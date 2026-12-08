@@ -12,16 +12,23 @@ import {
   isValidSshTarget,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
+  parseMacVmStat,
   parseRemoteHostSpecs
 } from './parsers'
 import {
+  buildSshHubCacheArgs,
   buildSshProbeArgs,
+  collectBoardSnapshot,
+  computeCpuUsageFromTicks,
   defaultExecRunner,
+  HUB_CACHE_READ_SCRIPT,
   LINUX_DF_FALLBACK_EXCLUDE_ARGS,
   LINUX_DISK_PROBE_SCRIPT,
   LINUX_LOCAL_MOUNTS_AWK,
   LINUX_PROBE_SCRIPT,
+  MAC_FAST_PROBE_SCRIPT,
   mapWithConcurrency,
+  parseHubCacheOutput,
   probeRemoteHost,
   REMOTE_DISPATCH_SCRIPT
 } from './probes'
@@ -1075,4 +1082,306 @@ test('defaultExecRunner pipes stdin cleanly and kills child process group on tim
   assert.equal(timedOutErr?.code, 'ETIMEDOUT')
   assert.equal(timedOutErr?.killed, true)
   assert.ok(elapsed < 3000, `expected quick timeout kill, took ${elapsed}ms`)
+})
+
+test('parseMacVmStat and parseMacProbeOutput fast path parse vm_stat and cpuOverride without top', () => {
+  assert.equal(MAC_FAST_PROBE_SCRIPT.includes('top -l 2'), false)
+  assert.ok(MAC_FAST_PROBE_SCRIPT.includes('vm_stat'))
+
+  const fastMacOutput = `===OS===
+Darwin
+===SYS===
+eggdeMac-mini.local
+Mac16,10
+Apple M4
+10
+17179869184
+===LOAD===
+{ 3.10 2.40 1.95 }
+===SWAP===
+total = 6144.00M  used = 3072.00M  free = 3072.00M  (encrypted)
+===UPTIME===
+{ sec = 1796000000, usec = 0 } Tue Dec  1 00:00:00 2026
+===PRESSURE===
+System-wide memory free percentage: 52%
+===VM_STAT===
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               16384.
+Pages active:                            262144.
+Pages inactive:                          262144.
+Pages speculative:                        16384.
+Pages wired down:                        196608.
+Pages occupied by compressor:            294912.
+===GPU===
+      "PerformanceStatistics" = {"Alloc system memory"=2147483648,"Tiler Utilization %"=10,"Renderer Utilization %"=12,"Device Utilization %"=15,"In use system memory"=268435456}
+      "model" = "Apple M4"
+      "gpu-core-count" = 10
+===DISK===
+Filesystem     1024-blocks      Used Available Capacity iused     ifree %iused  Mounted on
+/dev/disk3s5     239362496 169252600  44040192    80% 2506224 378152240    1%   /System/Volumes/Data
+===PS_MEM===
+  101 egg    2.3  2.7  455680 Orca
+===PS_CPU===
+  201 egg   14.2  0.7  114688 node
+`
+
+  const vm = parseMacVmStat(fastMacOutput.split('===VM_STAT===')[1].split('===GPU===')[0], 17179869184)
+  assert.ok(vm !== null)
+  assert.equal(vm?.pageSize, 16384)
+  assert.equal(vm?.wiredBytes, 196608 * 16384)
+  assert.equal(vm?.compressedBytes, 294912 * 16384)
+  assert.equal(vm?.freeBytes, (16384 + 16384) * 16384)
+  assert.equal(vm?.usedBytes, 17179869184 - 32768 * 16384)
+
+  const cpuFromTicks = computeCpuUsageFromTicks(
+    { user: 1000, sys: 500, idle: 8500 },
+    { user: 1200, sys: 600, idle: 9200 }
+  )
+  assert.deepEqual(cpuFromTicks, { usagePct: 30, userPct: 20, sysPct: 10, idlePct: 70 })
+  assert.equal(
+    computeCpuUsageFromTicks({ user: 10, sys: 10, idle: 10 }, { user: 10, sys: 10, idle: 10 }),
+    null
+  )
+
+  const host = parseMacProbeOutput(fastMacOutput, {
+    id: 'local',
+    isLocal: true,
+    connectedVia: 'local',
+    collectedAt: 1796100000000,
+    durationMs: 55,
+    cpuOverride: cpuFromTicks!
+  })
+  assert.equal(host.online, true)
+  assert.equal(host.platform, 'macos')
+  assert.equal(host.label, 'Mac mini (M4)')
+  assert.equal(host.cpu?.usagePct, 30)
+  assert.equal(host.cpu?.userPct, 20)
+  assert.equal(host.cpu?.sysPct, 10)
+  assert.equal(host.memory?.wiredBytes, 196608 * 16384)
+  assert.equal(host.memory?.compressedBytes, 294912 * 16384)
+  assert.equal(host.memory?.freeBytes, 32768 * 16384)
+  assert.equal(host.memory?.pressureFreePct, 52)
+  assert.equal(host.appleGpu?.deviceUtilPct, 15)
+})
+
+test('buildSshProbeArgs and buildSshHubCacheArgs configure short ControlMaster only on outer SSH', () => {
+  const directArgs = buildSshProbeArgs(
+    { target: 'gpu3_ali', display: 'gpu3_ali' },
+    6,
+    { controlMasterDir: '/tmp/hrb-cm-501' }
+  )
+  assert.ok(directArgs.includes('ControlMaster=auto'))
+  assert.ok(directArgs.includes('ControlPersist=180'))
+  assert.ok(directArgs.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  assert.deepEqual(directArgs.slice(-3), ['gpu3_ali', 'sh', '-s'])
+
+  const jumpArgs = buildSshProbeArgs(
+    { jumpHost: 'gpu3_ali', target: 'guohongjie@172.28.4.52', display: 'gpu3_ali → 172.28.4.52' },
+    6,
+    { controlMasterDir: '/tmp/hrb-cm-501' }
+  )
+  const innerSshIdx = jumpArgs.indexOf('ssh')
+  assert.ok(innerSshIdx > 0)
+  const outerSlice = jumpArgs.slice(0, innerSshIdx)
+  const innerSlice = jumpArgs.slice(innerSshIdx)
+  assert.ok(outerSlice.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  assert.equal(innerSlice.some((a) => a.startsWith('ControlPath=')), false)
+
+  const disabledArgs = buildSshProbeArgs(
+    { target: 'gpu3_ali', display: 'gpu3_ali' },
+    6,
+    { disableControlMaster: true }
+  )
+  assert.equal(disabledArgs.includes('ControlMaster=auto'), false)
+
+  const hubArgs = buildSshHubCacheArgs('gpu3_ali', 6, { controlMasterDir: '/tmp/hrb-cm-501' })
+  assert.ok(hubArgs.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  assert.deepEqual(hubArgs.slice(-3), ['gpu3_ali', 'sh', '-s'])
+})
+
+test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew and falls back per-host on stale/missing entries', async () => {
+  const hubNowMs = 1796100000000
+  // Simulate +2h local clock skew relative to hub clock
+  const localSkewedNow = () => hubNowMs + 2 * 3600 * 1000
+
+  const makeHubOutput = (hostsMap: Record<string, unknown>) =>
+    `===HRB_HUB_NOW_MS===\n${hubNowMs}\n===HRB_HUB_CACHE_JSON===\n${JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: hubNowMs - 500,
+      intervalSec: 4,
+      hosts: hostsMap
+    })}`
+
+  assert.equal(parseHubCacheOutput('===HRB_HUB_NO_CACHE===\n'), null)
+  assert.equal(parseHubCacheOutput('not json'), null)
+  const parsedOk = parseHubCacheOutput(makeHubOutput({}))
+  assert.equal(parsedOk?.hubNowMs, hubNowMs)
+
+  const defaultSettings = {
+    remoteHosts:
+      'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16',
+    refreshIntervalSec: 15,
+    sshTimeoutSec: 6,
+    localHostLabel: '',
+    showStatusBar: true
+  }
+
+  // Case A: All 3 remote hosts hit fresh hub cache in 1 SSH call despite +2h local clock skew
+  const sshCallsA: string[] = []
+  const snapA = await collectBoardSnapshot(
+    defaultSettings,
+    async (bin, args, opts) => {
+      if (bin === '/bin/sh') return { stdout: SAMPLE_MAC_OUTPUT, stderr: '' }
+      if (bin === 'ssh') {
+        sshCallsA.push(opts.input === HUB_CACHE_READ_SCRIPT ? 'hub-cache' : 'live-probe')
+        assert.equal(opts.input, HUB_CACHE_READ_SCRIPT)
+        assert.ok(args.includes('gpu3_ali'))
+        return {
+          stdout: makeHubOutput({
+            local: {
+              collectedAt: hubNowMs - 2000,
+              durationMs: 320,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_LINUX_OUTPUT
+            },
+            'guohongjie@172.28.4.52': {
+              collectedAt: hubNowMs - 3000,
+              durationMs: 410,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_GPU52_OUTPUT
+            },
+            'root@172.28.4.16': {
+              collectedAt: hubNowMs - 4000,
+              durationMs: 380,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-016')
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return { stdout: '', stderr: '' }
+    },
+    localSkewedNow,
+    'darwin',
+    { disableControlMaster: true }
+  )
+
+  assert.deepEqual(sshCallsA, ['hub-cache'])
+  assert.equal(snapA.hosts.length, 4)
+  assert.equal(snapA.hosts[1].connectedVia, 'gpu3_ali · cache')
+  assert.equal(snapA.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52 · cache')
+  assert.equal(snapA.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16 · cache')
+  assert.equal(snapA.hosts[2].nvidiaGpus?.length, 6)
+
+  // Case B: gpu52 is stale (>30s) and gpu16 is ok=false -> only those 2 fall back to live SSH
+  const liveTargetsB: string[] = []
+  const snapB = await collectBoardSnapshot(
+    defaultSettings,
+    async (bin, args, opts) => {
+      if (bin === '/bin/sh') return { stdout: SAMPLE_MAC_OUTPUT, stderr: '' }
+      if (bin === 'ssh') {
+        if (opts.input === HUB_CACHE_READ_SCRIPT) {
+          return {
+            stdout: makeHubOutput({
+              local: {
+                collectedAt: hubNowMs - 2000,
+                durationMs: 300,
+                ok: true,
+                error: null,
+                stdout: SAMPLE_LINUX_OUTPUT
+              },
+              'guohongjie@172.28.4.52': {
+                collectedAt: hubNowMs - 45000, // stale > 30s
+                durationMs: 410,
+                ok: true,
+                error: null,
+                stdout: SAMPLE_GPU52_OUTPUT
+              },
+              'root@172.28.4.16': {
+                collectedAt: hubNowMs - 1000,
+                durationMs: 5000,
+                ok: false,
+                error: 'timeout',
+                stdout: ''
+              }
+            }),
+            stderr: ''
+          }
+        }
+        assert.equal(opts.input, REMOTE_DISPATCH_SCRIPT)
+        const target = args[args.length - 3]
+        liveTargetsB.push(target)
+        return {
+          stdout:
+            target === 'guohongjie@172.28.4.52'
+              ? SAMPLE_GPU52_OUTPUT
+              : SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-016'),
+          stderr: ''
+        }
+      }
+      return { stdout: '', stderr: '' }
+    },
+    () => hubNowMs,
+    'darwin',
+    { disableControlMaster: true }
+  )
+
+  assert.equal(snapB.hosts[1].connectedVia, 'gpu3_ali · cache')
+  assert.equal(snapB.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52')
+  assert.equal(snapB.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16')
+  assert.deepEqual(liveTargetsB.sort(), ['guohongjie@172.28.4.52', 'root@172.28.4.16'])
+
+  // Case C: Primary hub gpu3_ali fails SSH -> falls back to secondary hub gpu3 cache
+  const hubAttemptsC: string[] = []
+  const snapC = await collectBoardSnapshot(
+    defaultSettings,
+    async (bin, args, opts) => {
+      if (bin === '/bin/sh') return { stdout: SAMPLE_MAC_OUTPUT, stderr: '' }
+      if (bin === 'ssh' && opts.input === HUB_CACHE_READ_SCRIPT) {
+        const hub = args[args.length - 3]
+        hubAttemptsC.push(hub)
+        if (hub === 'gpu3_ali') {
+          throw Object.assign(new Error('connect failed'), { stderr: 'ssh: timed out' })
+        }
+        return {
+          stdout: makeHubOutput({
+            local: {
+              collectedAt: hubNowMs - 1000,
+              durationMs: 250,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_LINUX_OUTPUT
+            },
+            'guohongjie@172.28.4.52': {
+              collectedAt: hubNowMs - 1000,
+              durationMs: 300,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_GPU52_OUTPUT
+            },
+            'root@172.28.4.16': {
+              collectedAt: hubNowMs - 1000,
+              durationMs: 300,
+              ok: true,
+              error: null,
+              stdout: SAMPLE_LINUX_OUTPUT
+            }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error('should not fall back to live probe when secondary hub cache succeeded')
+    },
+    () => hubNowMs,
+    'darwin',
+    { disableControlMaster: true }
+  )
+
+  assert.deepEqual(hubAttemptsC, ['gpu3_ali', 'gpu3'])
+  assert.equal(snapC.hosts[1].connectedVia, 'gpu3 · cache')
+  assert.equal(snapC.hosts[2].connectedVia, 'gpu3 → 172.28.4.52 · cache')
 })

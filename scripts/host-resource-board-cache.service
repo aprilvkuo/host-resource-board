@@ -1,0 +1,17 @@
+[Unit]
+Description=Host Resource Board Cluster Cache Daemon (Plan A2)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/hrb-cache-daemon.py
+Environment=HRB_INTERVAL_SEC=4
+Environment=HRB_SSH_TIMEOUT_SEC=8
+Environment=HRB_CONNECT_TIMEOUT_SEC=4
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

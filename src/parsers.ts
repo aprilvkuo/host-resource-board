@@ -485,6 +485,71 @@ function summarizeGpuProcesses(procs: GpuProcessInfo[]): string {
     .join(' + ')
 }
 
+export interface MacCpuOverride {
+  usagePct: number
+  userPct: number
+  sysPct: number
+  idlePct: number
+}
+
+export interface ParsedMacVmStat {
+  pageSize: number
+  usedBytes: number
+  wiredBytes: number
+  compressedBytes: number
+  freeBytes: number
+  effectiveTotalBytes: number
+}
+
+export function parseMacVmStat(vmStatText: string, totalMemBytes: number): ParsedMacVmStat | null {
+  if (!vmStatText || !vmStatText.trim()) return null
+  const pageSizeM = vmStatText.match(/page size of\s+(\d+)\s+bytes/i)
+  const pageSize = pageSizeM ? Math.max(1024, Number(pageSizeM[1])) : 16384
+
+  const readPages = (label: string): number => {
+    const re = new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\s*(\\d+)\\.?`, 'im')
+    const m = vmStatText.match(re)
+    return m ? Number(m[1]) || 0 : 0
+  }
+
+  const freePages = readPages('Pages free')
+  const specPages = readPages('Pages speculative')
+  const activePages = readPages('Pages active')
+  const inactivePages = readPages('Pages inactive')
+  const wiredPages = readPages('Pages wired down')
+  const compPages = readPages('Pages occupied by compressor')
+
+  if (
+    freePages === 0 &&
+    activePages === 0 &&
+    inactivePages === 0 &&
+    wiredPages === 0 &&
+    compPages === 0
+  ) {
+    return null
+  }
+
+  const wiredBytes = wiredPages * pageSize
+  const compressedBytes = compPages * pageSize
+  const freeBytes = (freePages + specPages) * pageSize
+  const accountedBytes =
+    (activePages + inactivePages + wiredPages + compPages + freePages + specPages) * pageSize
+  const effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : accountedBytes
+  const usedBytes =
+    effectiveTotalBytes > 0
+      ? Math.max(0, effectiveTotalBytes - freeBytes)
+      : (activePages + inactivePages + wiredPages + compPages) * pageSize
+
+  return {
+    pageSize,
+    usedBytes,
+    wiredBytes,
+    compressedBytes,
+    freeBytes,
+    effectiveTotalBytes
+  }
+}
+
 export function parseMacProbeOutput(
   raw: string,
   meta: {
@@ -495,6 +560,7 @@ export function parseMacProbeOutput(
     attemptedTargets?: string[]
     collectedAt: number
     durationMs: number
+    cpuOverride?: MacCpuOverride
   }
 ): HostSnapshot {
   const sec = splitSections(raw)
@@ -507,17 +573,38 @@ export function parseMacProbeOutput(
 
   const loadAvg = parseLoadAvg(sec.LOAD || sec.TOP || '')
 
-  // Parse CPU usage from the LAST `CPU usage:` line of `top -l 2 -n 0 -s 1`
+  // Parse CPU usage: prefer legacy `===TOP===` when present, else `===CPU_USAGE===` or `meta.cpuOverride`
   const topLines = (sec.TOP || '').split('\n')
   const cpuLines = topLines.filter((l) => /CPU usage:/i.test(l))
   const lastCpuLine = cpuLines[cpuLines.length - 1] || ''
   const cpuMatch = lastCpuLine.match(
     /CPU usage:\s*([0-9.]+)%\s*user,\s*([0-9.]+)%\s*sys,\s*([0-9.]+)%\s*idle/i
   )
-  const userPct = cpuMatch ? round1(Number(cpuMatch[1])) : 0
-  const sysPct = cpuMatch ? round1(Number(cpuMatch[2])) : 0
-  const idlePct = cpuMatch ? round1(Number(cpuMatch[3])) : 100
-  const usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+  const fastCpuText = (sec.CPU_USAGE || '').trim()
+  const fastUserM = fastCpuText.match(/user\s*=\s*([0-9.]+)/i)
+  const fastSysM = fastCpuText.match(/sys\s*=\s*([0-9.]+)/i)
+  const fastIdleM = fastCpuText.match(/idle\s*=\s*([0-9.]+)/i)
+
+  let userPct = 0
+  let sysPct = 0
+  let idlePct = 100
+  let usagePct = 0
+  if (cpuMatch) {
+    userPct = round1(Number(cpuMatch[1]))
+    sysPct = round1(Number(cpuMatch[2]))
+    idlePct = round1(Number(cpuMatch[3]))
+    usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+  } else if (fastUserM && fastSysM && fastIdleM) {
+    userPct = round1(Number(fastUserM[1]))
+    sysPct = round1(Number(fastSysM[1]))
+    idlePct = round1(Math.max(0, Math.min(100, Number(fastIdleM[1]))))
+    usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+  } else if (meta.cpuOverride) {
+    userPct = round1(Math.max(0, meta.cpuOverride.userPct))
+    sysPct = round1(Math.max(0, meta.cpuOverride.sysPct))
+    idlePct = round1(Math.max(0, Math.min(100, meta.cpuOverride.idlePct)))
+    usagePct = round1(Math.max(0, Math.min(100, meta.cpuOverride.usagePct)))
+  }
 
   const cpu: CpuMetrics = {
     usagePct,
@@ -529,7 +616,7 @@ export function parseMacProbeOutput(
     loadAvg
   }
 
-  // Parse PhysMem from last `PhysMem:` line
+  // Parse PhysMem: prefer legacy `===TOP===` PhysMem when present, else fast `===VM_STAT===`
   const physLines = topLines.filter((l) => /PhysMem:/i.test(l))
   const lastPhysLine = physLines[physLines.length - 1] || ''
   const physMatch = lastPhysLine.match(
@@ -539,6 +626,7 @@ export function parseMacProbeOutput(
   let wiredBytes = 0
   let compressedBytes = 0
   let freeBytes = 0
+  let effectiveTotalBytes = totalMemBytes
   if (physMatch) {
     usedBytes = parseSizeToBytes(physMatch[1])
     const detail = physMatch[2]
@@ -547,8 +635,17 @@ export function parseMacProbeOutput(
     if (wiredM) wiredBytes = parseSizeToBytes(wiredM[1])
     if (compM) compressedBytes = parseSizeToBytes(compM[1])
     freeBytes = parseSizeToBytes(physMatch[3])
+    effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : usedBytes + freeBytes
+  } else {
+    const vmStat = parseMacVmStat(sec.VM_STAT || '', totalMemBytes)
+    if (vmStat) {
+      usedBytes = vmStat.usedBytes
+      wiredBytes = vmStat.wiredBytes
+      compressedBytes = vmStat.compressedBytes
+      freeBytes = vmStat.freeBytes
+      effectiveTotalBytes = vmStat.effectiveTotalBytes
+    }
   }
-  const effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : usedBytes + freeBytes
   if (effectiveTotalBytes > 0 && usedBytes > effectiveTotalBytes) {
     usedBytes = Math.max(0, effectiveTotalBytes - freeBytes)
   }

@@ -335,3 +335,71 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker implements Stale-While-Revalidate on resources.snapshot(force=false) for instant 0ms panel open', async () => {
+  let cleanup: (() => void) | null = null
+  let currentNow = 1796100000000
+  const gate: { release: (() => void) | null } = { release: null }
+  let pollCount = 0
+
+  const host = mockHost({
+    capabilities: ['settings:own'],
+    settings: {
+      remoteHosts: 'gpu3_ali|gpu3',
+      refreshIntervalSec: 15,
+      sshTimeoutSec: 5,
+      localHostLabel: '',
+      showStatusBar: true
+    }
+  })
+
+  const mockMain = {
+    default(orca: OrcaWorkerApi) {
+      cleanup = activateWithDeps(orca, {
+        platform: 'darwin',
+        disableBackgroundPolling: true,
+        now: () => currentNow,
+        runner: async (bin) => {
+          if (bin === '/bin/sh') {
+            pollCount++
+            if (pollCount === 2) {
+              await new Promise<void>((resolve) => {
+                gate.release = resolve
+              })
+            }
+            return { stdout: MOCK_MAC_OUT, stderr: '' }
+          }
+          return { stdout: MOCK_LINUX_OUT, stderr: '' }
+        }
+      })
+    },
+    deactivate() {
+      cleanup?.()
+    }
+  }
+
+  const worker = await mountWorker(mockMain, { host })
+
+  // 1. Prime cache at t0
+  const first = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
+  assert.equal(first.collectedAt, 1796100000000)
+
+  // 2. Advance past CACHE_TTL_MS and request with force=false -> must return stale snapshot IMMEDIATELY
+  currentNow += 20_000
+  const swrSnap = (await worker.request('resources.snapshot', { force: false })) as BoardSnapshot
+  assert.equal(swrSnap.collectedAt, 1796100000000)
+
+  // Wait a microtask so background revalidation reaches the deferred promise
+  await new Promise((r) => setTimeout(r, 10))
+  assert.ok(gate.release !== null, 'expected background revalidation to be in flight')
+
+  // 3. Release background revalidation -> broadcasts updated snapshot
+  gate.release?.()
+  await new Promise((r) => setTimeout(r, 20))
+  const updatedEvents = worker.posts.filter((p) => p.event === 'resources.updated')
+  const latestPayload = updatedEvents[updatedEvents.length - 1]?.payload as BoardSnapshot | undefined
+  assert.equal(latestPayload?.collectedAt, 1796100020000)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

@@ -11,7 +11,8 @@
     gpuViewModes: Object.create(null), // host.id -> 'cards' | 'table'
     openDetails: Object.create(null), // detailKey -> boolean
     paused: false,
-    pollTimer: null
+    watchdogTimer: null,
+    lastRenderSig: ''
   }
 
   function escapeHtml(val) {
@@ -149,7 +150,7 @@
 
     const compactTabs = hosts.length >= 4
     const tabsHtml = [
-      `<button class="tab-btn ${state.selectedView === 'all' ? 'active' : ''}" data-view="all">${overviewLabel}</button>`
+      `<button class="tab-btn ${state.selectedView === 'all' ? 'active' : ''}" data-morph-key="tab:all" data-view="all">${overviewLabel}</button>`
     ]
     for (const h of hosts) {
       const sev = hostSeverity(h)
@@ -161,12 +162,12 @@
             : ` (${h.nvidiaGpus.length}GPU)`
           : ''
       tabsHtml.push(
-        `<button class="tab-btn ${state.selectedView === h.id ? 'active' : ''}" data-view="${escapeHtml(h.id)}"><span class="dot ${dotCls}"></span>${escapeHtml(h.label)}${escapeHtml(gpuSuffix)}</button>`
+        `<button class="tab-btn ${state.selectedView === h.id ? 'active' : ''}" data-morph-key="tab:${escapeHtml(h.id)}" data-view="${escapeHtml(h.id)}"><span class="dot ${dotCls}"></span>${escapeHtml(h.label)}${escapeHtml(gpuSuffix)}</button>`
       )
     }
 
     return `
-      <div class="topbar">
+      <div class="topbar" data-morph-key="topbar">
         <div class="topbar-row">
           <div class="title-wrap">
             <h1>Host Resources</h1>
@@ -177,7 +178,7 @@
               ${state.paused ? '⏸ 已暂停' : `⏱ ${intervalSec}s`}
             </button>
             <button class="ctrl-btn" data-action="refresh" ${state.loading ? 'disabled' : ''} title="立即强制刷新全部主机">
-              <span class="${state.loading ? 'icon-spin' : ''}">↻</span>${state.loading ? '采集中' : '刷新'}
+              <span class="refresh-icon ${state.loading ? 'icon-spin' : ''}">↻</span><span class="refresh-label">${state.loading ? '采集中' : '刷新'}</span>
             </button>
           </div>
         </div>
@@ -219,7 +220,7 @@
     }
 
     return `
-      <div class="panel cluster-banner">
+      <div class="panel cluster-banner" data-morph-key="cluster-banner">
         <div class="cluster-banner-head">
           <div class="cluster-banner-title">
             <span>集群 GPU 总览</span>
@@ -393,7 +394,7 @@
       }
     }
     const gridCls = cards.length === 3 || cards.length === 6 ? 'kpi-grid kpi-grid-3' : 'kpi-grid'
-    return `${renderClusterSummary(hosts)}<div class="${gridCls}">${cards.join('')}</div>`
+    return `${renderClusterSummary(hosts)}<div class="${gridCls}" data-morph-key="kpi-grid">${cards.join('')}</div>`
   }
 
   function renderAlerts(alerts) {
@@ -407,7 +408,7 @@
         </div>
       `
     })
-    return `<div class="alerts">${chips.join('')}</div>`
+    return `<div class="alerts" data-morph-key="alerts">${chips.join('')}</div>`
   }
 
   function renderDetailsSection(host) {
@@ -694,7 +695,7 @@
                 .join('\n')
             : '空闲'
           return `
-            <div class="gpu-card ${escapeHtml(g.state)}">
+            <div class="gpu-card ${escapeHtml(g.state)}" data-morph-key="gpu:${escapeHtml(host.id)}:${g.index}">
               <div class="gpu-head">
                 <span class="gpu-id mono">GPU ${g.index}</span>
                 <span class="gpu-head-meta mono ${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</span>
@@ -738,7 +739,7 @@
                 : 0
           const reason = g.statusReason || ''
           return `
-            <tr>
+            <tr data-morph-key="gpu-row:${escapeHtml(host.id)}:${g.index}">
               <td class="mono" style="font-weight:650;">GPU ${g.index}</td>
               <td>
                 <span class="badge ${badgeCls}" title="${escapeHtml(reason)}"><span class="dot ${dotCls}"></span>${escapeHtml(g.stateLabel)}</span>
@@ -898,19 +899,190 @@
     `
   }
 
-  function render() {
+  function getNodeKey(node) {
+    if (!node || node.nodeType !== 1) return null
+    return (
+      node.getAttribute('data-morph-key') ||
+      node.getAttribute('data-detail-key') ||
+      node.getAttribute('data-host-id') ||
+      node.id ||
+      null
+    )
+  }
+
+  function syncAttributes(existing, next) {
+    const isDetails = existing.tagName === 'DETAILS'
+    const isRefreshBtn =
+      existing.tagName === 'BUTTON' && existing.getAttribute('data-action') === 'refresh'
+
+    // Remove stale attributes
+    const existingAttrs = existing.attributes
+    for (let i = existingAttrs.length - 1; i >= 0; i--) {
+      const name = existingAttrs[i].name
+      if (isDetails && name === 'open') continue
+      if (isRefreshBtn && name === 'disabled') continue
+      if (!next.hasAttribute(name)) {
+        existing.removeAttribute(name)
+      }
+    }
+
+    // Set changed or new attributes
+    const nextAttrs = next.attributes
+    for (let i = 0; i < nextAttrs.length; i++) {
+      const { name, value } = nextAttrs[i]
+      if (isDetails && name === 'open') continue
+      if (isRefreshBtn && name === 'disabled') continue
+      if (existing.getAttribute(name) !== value) {
+        existing.setAttribute(name, value)
+      }
+    }
+
+    if (isDetails) {
+      const detailKey = existing.getAttribute('data-detail-key')
+      const desiredOpen = detailKey ? Boolean(state.openDetails[detailKey]) : next.hasAttribute('open')
+      if (existing.open !== desiredOpen) {
+        existing.open = desiredOpen
+      }
+    }
+
+    if (isRefreshBtn) {
+      existing.disabled = Boolean(state.loading)
+    }
+  }
+
+  function morphElement(existing, next) {
+    syncAttributes(existing, next)
+    morphChildren(existing, next)
+  }
+
+  function morphChildren(parent, nextParent) {
+    const nextNodes = Array.from(nextParent.childNodes)
+    const nextKeySet = new Set()
+    for (let i = 0; i < nextNodes.length; i++) {
+      const k = getNodeKey(nextNodes[i])
+      if (k) nextKeySet.add(k)
+    }
+
+    const keyedExisting = new Map()
+    for (let child = parent.firstChild; child; child = child.nextSibling) {
+      const k = getNodeKey(child)
+      if (k && !keyedExisting.has(k)) {
+        keyedExisting.set(k, child)
+      }
+    }
+
+    let cursor = parent.firstChild
+    for (let i = 0; i < nextNodes.length; i++) {
+      const nextChild = nextNodes[i]
+      const nextKey = getNodeKey(nextChild)
+
+      if (nextKey && keyedExisting.has(nextKey)) {
+        const match = keyedExisting.get(nextKey)
+        keyedExisting.delete(nextKey)
+        if (match.tagName === nextChild.tagName) {
+          if (match === cursor) {
+            cursor = cursor.nextSibling
+          } else {
+            parent.insertBefore(match, cursor)
+          }
+          morphElement(match, nextChild)
+          continue
+        }
+      }
+
+      // Drop any obsolete keyed node at cursor that won't be used later
+      while (cursor) {
+        const cursorKey = getNodeKey(cursor)
+        if (!cursorKey || nextKeySet.has(cursorKey)) break
+        const toRemove = cursor
+        cursor = cursor.nextSibling
+        parent.removeChild(toRemove)
+      }
+
+      if (cursor && !getNodeKey(cursor) && cursor.nodeType === nextChild.nodeType) {
+        if (nextChild.nodeType === 3) {
+          if (cursor.nodeValue !== nextChild.nodeValue) {
+            cursor.nodeValue = nextChild.nodeValue
+          }
+          cursor = cursor.nextSibling
+          continue
+        }
+        if (nextChild.nodeType === 1 && cursor.tagName === nextChild.tagName) {
+          morphElement(cursor, nextChild)
+          cursor = cursor.nextSibling
+          continue
+        }
+      }
+
+      parent.insertBefore(nextChild, cursor)
+    }
+
+    while (cursor) {
+      const toRemove = cursor
+      cursor = cursor.nextSibling
+      parent.removeChild(toRemove)
+    }
+  }
+
+  function morphHtml(root, html) {
+    const tpl = document.createElement('template')
+    tpl.innerHTML = html
+    morphChildren(root, tpl.content)
+  }
+
+  function syncLoadingUi() {
+    const btn = document.querySelector('#app button[data-action="refresh"]')
+    if (!btn) return
+    btn.disabled = Boolean(state.loading)
+    const icon = btn.querySelector('.refresh-icon')
+    if (icon) icon.classList.toggle('icon-spin', Boolean(state.loading))
+    const label = btn.querySelector('.refresh-label')
+    if (label) label.textContent = state.loading ? '采集中' : '刷新'
+  }
+
+  function computeRenderSig() {
+    const snap = state.snapshot
+    const gpuModes = Object.keys(state.gpuViewModes)
+      .sort()
+      .map((k) => `${k}:${state.gpuViewModes[k]}`)
+      .join(',')
+    const hostSummary = snap && Array.isArray(snap.hosts)
+      ? snap.hosts.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.collectedAt}`).join('|')
+      : ''
+    return JSON.stringify([
+      snap ? snap.collectedAt : null,
+      snap ? snap.refreshIntervalSec : null,
+      hostSummary,
+      state.error || '',
+      state.selectedView,
+      state.paused,
+      gpuModes
+    ])
+  }
+
+  function render(forceRender) {
     const root = document.getElementById('app')
     if (!root) return
 
     if (!state.snapshot) {
       if (state.error) {
-        root.innerHTML = `
-          <div class="boot-state">
+        const errSig = `err:${state.error}`
+        if (!forceRender && state.lastRenderSig === errSig) {
+          syncLoadingUi()
+          return
+        }
+        state.lastRenderSig = errSig
+        morphHtml(
+          root,
+          `
+          <div class="boot-state" data-morph-key="boot-error">
             <div class="boot-title text-danger">采集失败</div>
             <div class="boot-sub">${escapeHtml(state.error)}</div>
             <button class="ctrl-btn" data-action="refresh">重试刷新</button>
           </div>
-        `
+          `
+        )
+        syncLoadingUi()
       }
       return
     }
@@ -920,6 +1092,13 @@
     if (state.selectedView !== 'all' && !hosts.some((h) => h.id === state.selectedView)) {
       state.selectedView = 'all'
     }
+
+    const sig = computeRenderSig()
+    if (!forceRender && sig === state.lastRenderSig) {
+      syncLoadingUi()
+      return
+    }
+    state.lastRenderSig = sig
 
     const visibleHosts =
       state.selectedView === 'all' ? hosts : hosts.filter((h) => h.id === state.selectedView)
@@ -936,12 +1115,14 @@
       })
       .join('')
 
-    root.innerHTML = `
+    morphHtml(
+      root,
+      `
       ${renderTopbar(snap)}
       ${state.selectedView === 'all' ? renderKpis(hosts) : ''}
       ${renderAlerts(visibleAlerts)}
       ${hostSections}
-      <div class="footer-note">
+      <div class="footer-note" data-morph-key="footer">
         <div class="footer-legend">
           <span class="legend-item"><span class="dot dot-idle"></span><strong>完全空闲</strong>(无任务)</span>
           <span class="legend-item"><span class="dot dot-inefficient"></span><strong>低效占卡</strong>(占卡低算力)</span>
@@ -951,10 +1132,12 @@
         </div>
         <div class="footer-meta">
           <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
-          <span class="mono">Host Resource Board v0.3.1</span>
+          <span class="mono">Host Resource Board v0.4.0</span>
         </div>
       </div>
-    `
+      `
+    )
+    syncLoadingUi()
   }
 
   async function fetchSnapshot(force) {
@@ -964,7 +1147,7 @@
       return
     }
     state.loading = true
-    if (state.snapshot) render()
+    syncLoadingUi()
 
     try {
       const snap = await window.orca.plugin.request(
@@ -972,32 +1155,37 @@
         { force: Boolean(force) },
         { timeoutMs: REQUEST_TIMEOUT_MS }
       )
-      state.snapshot = snap
-      state.error = null
-      schedulePanelPoll(snap && snap.refreshIntervalSec)
+      if (!state.paused || force || !state.snapshot) {
+        state.snapshot = snap
+        state.error = null
+      }
+      scheduleWatchdog(snap && snap.refreshIntervalSec)
     } catch (err) {
       state.error = err && err.message ? err.message : String(err)
     } finally {
       state.loading = false
       render()
+      syncLoadingUi()
     }
   }
 
-  function clearPanelPoll() {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer)
-      state.pollTimer = null
+  function clearWatchdog() {
+    if (state.watchdogTimer) {
+      clearTimeout(state.watchdogTimer)
+      state.watchdogTimer = null
     }
   }
 
-  function schedulePanelPoll(intervalSec) {
-    clearPanelPoll()
+  function scheduleWatchdog(intervalSec) {
+    clearWatchdog()
     if (state.paused || document.visibilityState === 'hidden') return
-    const ms = Math.max(5000, Math.round((Number(intervalSec) || 15) * 1000))
-    state.pollTimer = setInterval(() => {
+    const sec = Number(intervalSec) || (state.snapshot && state.snapshot.refreshIntervalSec) || 15
+    const watchdogMs = Math.max(25000, Math.round(sec * 2500))
+    state.watchdogTimer = setTimeout(() => {
+      state.watchdogTimer = null
       if (document.visibilityState === 'hidden' || state.paused || state.loading) return
       void fetchSnapshot(false)
-    }, ms)
+    }, watchdogMs)
   }
 
   function bindEvents() {
@@ -1017,12 +1205,13 @@
       if (action === 'toggle-pause') {
         state.paused = !state.paused
         if (state.paused) {
-          clearPanelPoll()
+          clearWatchdog()
+          render()
         } else {
-          schedulePanelPoll(state.snapshot && state.snapshot.refreshIntervalSec)
-          void fetchSnapshot(true)
+          render()
+          scheduleWatchdog(state.snapshot && state.snapshot.refreshIntervalSec)
+          void fetchSnapshot(false)
         }
-        render()
         return
       }
 
@@ -1054,20 +1243,21 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        clearPanelPoll()
+        clearWatchdog()
       } else if (!state.paused) {
         void fetchSnapshot(false)
-        schedulePanelPoll(state.snapshot && state.snapshot.refreshIntervalSec)
+        scheduleWatchdog(state.snapshot && state.snapshot.refreshIntervalSec)
       }
     })
 
     if (window.orca && window.orca.plugin && typeof window.orca.plugin.on === 'function') {
       window.orca.plugin.on('resources.updated', (snap) => {
         if (!snap || typeof snap !== 'object') return
+        if (state.paused) return
         state.snapshot = snap
         state.error = null
-        if (!state.paused && document.visibilityState !== 'hidden') {
-          schedulePanelPoll(snap.refreshIntervalSec)
+        if (document.visibilityState !== 'hidden') {
+          scheduleWatchdog(snap.refreshIntervalSec)
         }
         render()
       })

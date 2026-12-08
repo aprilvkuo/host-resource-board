@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { chmodSync, mkdirSync } from 'node:fs'
+import { cpus as osCpus, type CpuInfo } from 'node:os'
 import {
   evaluateHostAlerts,
   isValidSshTarget,
@@ -6,7 +8,10 @@ import {
   parseMacProbeOutput,
   parseRemoteHostSpecs,
   resolveSpecRoutes,
-  splitSections
+  round1,
+  splitSections,
+  stripSshUser,
+  type MacCpuOverride
 } from './parsers'
 import type {
   BoardSnapshot,
@@ -31,6 +36,111 @@ export type CommandExecFn = (
 
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024
 export const MAX_REMOTE_CONCURRENCY = 5
+export const HUB_CACHE_MAX_AGE_MS = 30_000
+const MAC_COLD_CPU_SAMPLE_MS = 120
+
+export interface CpuTickTotals {
+  user: number
+  sys: number
+  idle: number
+}
+
+let prevLocalCpuTicks: CpuTickTotals | null = null
+
+export function resetLocalCpuTickCache(): void {
+  prevLocalCpuTicks = null
+}
+
+export function readLocalCpuTickTotals(cpuList: CpuInfo[] = osCpus()): CpuTickTotals {
+  let user = 0
+  let sys = 0
+  let idle = 0
+  for (const cpu of cpuList) {
+    user += (cpu.times.user || 0) + (cpu.times.nice || 0)
+    sys += (cpu.times.sys || 0) + (cpu.times.irq || 0)
+    idle += cpu.times.idle || 0
+  }
+  return { user, sys, idle }
+}
+
+export function computeCpuUsageFromTicks(
+  prev: CpuTickTotals,
+  curr: CpuTickTotals
+): MacCpuOverride | null {
+  const dUser = Math.max(0, curr.user - prev.user)
+  const dSys = Math.max(0, curr.sys - prev.sys)
+  const dIdle = Math.max(0, curr.idle - prev.idle)
+  const dTotal = dUser + dSys + dIdle
+  if (dTotal <= 0) return null
+  const userPct = round1((dUser / dTotal) * 100)
+  const sysPct = round1((dSys / dTotal) * 100)
+  const idlePct = round1(Math.max(0, Math.min(100, (dIdle / dTotal) * 100)))
+  const usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+  return { usagePct, userPct, sysPct, idlePct }
+}
+
+export const MAC_FAST_PROBE_SCRIPT = [
+  'export LC_ALL=C LANG=C',
+  '_td=$(mktemp -d 2>/dev/null || echo "")',
+  'if [ -n "$_td" ]; then',
+  '  trap \'rm -rf "$_td"\' EXIT',
+  '  ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | grep -E \'"(model|PerformanceStatistics|gpu-core-count)"\' >"$_td/gpu" &',
+  '  _p1=$!',
+  '  ps -amcwwwxo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 8 >"$_td/pmem" &',
+  '  _p2=$!',
+  '  ps -arcwwwxo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 8 >"$_td/pcpu" &',
+  '  _p3=$!',
+  'fi',
+  'echo "===OS==="',
+  'echo "Darwin"',
+  'echo "===SYS==="',
+  'hostname',
+  'sysctl -n hw.model 2>/dev/null || echo ""',
+  'sysctl -n machdep.cpu.brand_string 2>/dev/null || echo ""',
+  'sysctl -n hw.ncpu 2>/dev/null || echo "1"',
+  'sysctl -n hw.memsize 2>/dev/null || echo "0"',
+  'echo "===LOAD==="',
+  'sysctl -n vm.loadavg 2>/dev/null || echo ""',
+  'echo "===SWAP==="',
+  'sysctl -n vm.swapusage 2>/dev/null || echo ""',
+  'echo "===UPTIME==="',
+  'sysctl -n kern.boottime 2>/dev/null || echo ""',
+  'echo "===PRESSURE==="',
+  'memory_pressure -Q 2>/dev/null || true',
+  'echo "===VM_STAT==="',
+  'vm_stat 2>/dev/null || true',
+  'echo "===DISK==="',
+  'df -k / /System/Volumes/Data 2>/dev/null || df -k / 2>/dev/null || true',
+  'if [ -n "$_td" ]; then',
+  '  wait "$_p1" "$_p2" "$_p3" 2>/dev/null || true',
+  '  echo "===GPU==="',
+  '  cat "$_td/gpu" 2>/dev/null || true',
+  '  echo "===PS_MEM==="',
+  '  cat "$_td/pmem" 2>/dev/null || true',
+  '  echo "===PS_CPU==="',
+  '  cat "$_td/pcpu" 2>/dev/null || true',
+  'else',
+  '  echo "===GPU==="',
+  '  ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | grep -E \'"(model|PerformanceStatistics|gpu-core-count)"\' || true',
+  '  echo "===PS_MEM==="',
+  '  ps -amcwwwxo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 8 || true',
+  '  echo "===PS_CPU==="',
+  '  ps -arcwwwxo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 8 || true',
+  'fi'
+].join('\n')
+
+export const HUB_CACHE_READ_SCRIPT = [
+  'export LC_ALL=C LANG=C',
+  '_f="/dev/shm/hrb-cache-$(id -un)/cluster-v1.json"',
+  'if [ -r "$_f" ]; then',
+  '  _ms=$(date +%s%3N 2>/dev/null)',
+  '  case "$_ms" in *[!0-9]*|\'\') _ms=$(python3 -c \'import time; print(int(time.time()*1000))\' 2>/dev/null || echo 0) ;; esac',
+  '  printf "===HRB_HUB_NOW_MS===\\n%s\\n===HRB_HUB_CACHE_JSON===\\n" "$_ms"',
+  '  cat "$_f"',
+  'else',
+  '  printf "===HRB_HUB_NO_CACHE===\\n"',
+  'fi'
+].join('\n')
 
 export const MAC_PROBE_SCRIPT = [
   'export LC_ALL=C LANG=C',
@@ -313,9 +423,42 @@ export const defaultExecRunner: CommandExecFn = (file, args, options) => {
   })
 }
 
-export function buildSshProbeArgs(route: RemoteHostRoute, sshTimeoutSec: number): string[] {
-  const connectTimeout = Math.max(2, Math.round(sshTimeoutSec))
-  const baseOpts = [
+export interface SshProbeOptions {
+  controlMasterDir?: string | null
+  disableControlMaster?: boolean
+}
+
+export function getSshControlMasterDir(): string | null {
+  if (process.platform === 'win32') return null
+  if (process.env.HRB_DISABLE_SSH_CONTROL_MASTER === '1') return null
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'u'
+  return `/tmp/hrb-cm-${uid}`
+}
+
+function ensureControlMasterDir(dir: string | null): string | null {
+  if (!dir) return null
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+    return dir
+  } catch {
+    return null
+  }
+}
+
+function resolveSshControlMasterDir(
+  options?: SshProbeOptions,
+  ensureDir = false
+): string | null {
+  if (options?.disableControlMaster) return null
+  const dir =
+    options?.controlMasterDir !== undefined ? options.controlMasterDir : getSshControlMasterDir()
+  if (!dir) return null
+  return ensureDir ? ensureControlMasterDir(dir) : dir
+}
+
+function buildSshBaseOpts(connectTimeout: number, controlMasterDir: string | null): string[] {
+  const opts = [
     '-T',
     '-o',
     'BatchMode=yes',
@@ -328,18 +471,108 @@ export function buildSshProbeArgs(route: RemoteHostRoute, sshTimeoutSec: number)
     '-o',
     'ServerAliveCountMax=1'
   ]
+  if (controlMasterDir) {
+    opts.push(
+      '-o',
+      'ControlMaster=auto',
+      '-o',
+      'ControlPersist=180',
+      '-o',
+      `ControlPath=${controlMasterDir}/%C`
+    )
+  }
+  return opts
+}
+
+export function buildSshProbeArgs(
+  route: RemoteHostRoute,
+  sshTimeoutSec: number,
+  options?: SshProbeOptions
+): string[] {
+  const connectTimeout = Math.max(2, Math.round(sshTimeoutSec))
+  const cmDir = resolveSshControlMasterDir(options, false)
+  const outerOpts = buildSshBaseOpts(connectTimeout, cmDir)
+  const innerOpts = buildSshBaseOpts(connectTimeout, null)
 
   if (route.jumpHost) {
     if (!isValidSshTarget(route.jumpHost) || !isValidSshTarget(route.target)) {
       throw new Error(`Unsafe SSH route rejected: ${route.jumpHost}>${route.target}`)
     }
-    return [...baseOpts, '--', route.jumpHost, 'ssh', ...baseOpts, '--', route.target, 'sh', '-s']
+    return [...outerOpts, '--', route.jumpHost, 'ssh', ...innerOpts, '--', route.target, 'sh', '-s']
   }
 
   if (!isValidSshTarget(route.target)) {
     throw new Error(`Unsafe SSH target rejected: ${route.target}`)
   }
-  return [...baseOpts, '--', route.target, 'sh', '-s']
+  return [...outerOpts, '--', route.target, 'sh', '-s']
+}
+
+export function buildSshHubCacheArgs(
+  hubTarget: string,
+  sshTimeoutSec: number,
+  options?: SshProbeOptions
+): string[] {
+  if (!isValidSshTarget(hubTarget)) {
+    throw new Error(`Unsafe SSH hub target rejected: ${hubTarget}`)
+  }
+  const connectTimeout = Math.max(2, Math.min(4, Math.round(sshTimeoutSec)))
+  const cmDir = resolveSshControlMasterDir(options, false)
+  const outerOpts = buildSshBaseOpts(connectTimeout, cmDir)
+  return [...outerOpts, '--', hubTarget, 'sh', '-s']
+}
+
+export interface HubCacheHostEntry {
+  collectedAt: number
+  durationMs: number
+  ok: boolean
+  error?: string | null
+  stdout: string
+}
+
+export interface HubCachePayload {
+  schemaVersion: number
+  generatedAt: number
+  intervalSec?: number
+  hosts: Record<string, HubCacheHostEntry>
+}
+
+export interface ParsedHubCacheResponse {
+  hubNowMs: number
+  payload: HubCachePayload
+}
+
+export function parseHubCacheOutput(stdout: string): ParsedHubCacheResponse | null {
+  if (!stdout || stdout.includes('===HRB_HUB_NO_CACHE===')) return null
+  const nowMarker = '===HRB_HUB_NOW_MS==='
+  const jsonMarker = '===HRB_HUB_CACHE_JSON==='
+  const nowIdx = stdout.indexOf(nowMarker)
+  const jsonIdx = stdout.indexOf(jsonMarker)
+  if (nowIdx < 0 || jsonIdx < 0 || jsonIdx <= nowIdx) return null
+
+  const nowStr = stdout.slice(nowIdx + nowMarker.length, jsonIdx).trim()
+  const hubNowMs = Number(nowStr)
+  if (!Number.isFinite(hubNowMs) || hubNowMs <= 0) return null
+
+  const jsonText = stdout.slice(jsonIdx + jsonMarker.length).trim()
+  if (!jsonText) return null
+
+  try {
+    const parsed = JSON.parse(jsonText) as Partial<HubCachePayload>
+    if (
+      !parsed ||
+      parsed.schemaVersion !== 1 ||
+      !parsed.hosts ||
+      typeof parsed.hosts !== 'object'
+    ) {
+      return null
+    }
+    return {
+      hubNowMs,
+      payload: parsed as HubCachePayload
+    }
+  } catch {
+    return null
+  }
 }
 
 function summarizeExecError(err: unknown): string {
@@ -388,6 +621,16 @@ function makeOfflineHost(params: {
   return host
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    const timerObj = t as unknown as { unref?: () => void }
+    if (typeof timerObj?.unref === 'function') {
+      timerObj.unref()
+    }
+  })
+}
+
 export async function probeLocalHost(
   settings: PluginSettings,
   runner: CommandExecFn = defaultExecRunner,
@@ -396,8 +639,12 @@ export async function probeLocalHost(
 ): Promise<HostSnapshot> {
   const startedAt = now()
   const platform = platformOverride ?? process.platform
-  const script = platform === 'darwin' ? MAC_PROBE_SCRIPT : LINUX_PROBE_SCRIPT
+  const isDarwin = platform === 'darwin'
+  const script = isDarwin ? MAC_FAST_PROBE_SCRIPT : LINUX_PROBE_SCRIPT
   const env = buildExecEnv()
+  const sampleNativeCpu = isDarwin && runner === defaultExecRunner
+  const coldStartTicks = sampleNativeCpu && !prevLocalCpuTicks ? readLocalCpuTickTotals() : null
+  const coldStartWallMs = coldStartTicks ? Date.now() : 0
 
   try {
     const { stdout } = await runner('/bin/sh', ['-c', script], {
@@ -405,18 +652,37 @@ export async function probeLocalHost(
       maxBuffer: DEFAULT_MAX_BUFFER,
       env
     })
+
+    let cpuOverride: MacCpuOverride | undefined
+    if (sampleNativeCpu) {
+      if (coldStartTicks) {
+        const elapsed = Date.now() - coldStartWallMs
+        if (elapsed < MAC_COLD_CPU_SAMPLE_MS) {
+          await sleepMs(MAC_COLD_CPU_SAMPLE_MS - elapsed)
+        }
+        const currTicks = readLocalCpuTickTotals()
+        cpuOverride = computeCpuUsageFromTicks(coldStartTicks, currTicks) ?? undefined
+        prevLocalCpuTicks = currTicks
+      } else if (prevLocalCpuTicks) {
+        const currTicks = readLocalCpuTickTotals()
+        cpuOverride = computeCpuUsageFromTicks(prevLocalCpuTicks, currTicks) ?? undefined
+        prevLocalCpuTicks = currTicks
+      }
+    }
+
     const collectedAt = now()
     const durationMs = Math.max(0, collectedAt - startedAt)
     const sec = splitSections(stdout)
     const detectedOs = (sec.OS || '').trim().toLowerCase()
-    if (detectedOs === 'darwin' || platform === 'darwin') {
+    if (detectedOs === 'darwin' || isDarwin) {
       return parseMacProbeOutput(stdout, {
         id: 'local',
         labelOverride: settings.localHostLabel,
         isLocal: true,
         connectedVia: 'local',
         collectedAt,
-        durationMs
+        durationMs,
+        cpuOverride
       })
     }
     return parseLinuxProbeOutput(stdout, {
@@ -444,13 +710,22 @@ export async function probeRemoteHost(
   spec: RemoteHostSpec,
   sshTimeoutSec: number,
   runner: CommandExecFn = defaultExecRunner,
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  sshOptions?: SshProbeOptions
 ): Promise<HostSnapshot> {
   const startedAt = now()
   const env = buildExecEnv()
   const routes = resolveSpecRoutes(spec)
   const attemptedTargets: string[] = []
   const errors: string[] = []
+  const effectiveCmDir =
+    runner === defaultExecRunner
+      ? resolveSshControlMasterDir(sshOptions, true)
+      : resolveSshControlMasterDir(sshOptions, false)
+  const resolvedSshOpts: SshProbeOptions = {
+    controlMasterDir: effectiveCmDir,
+    disableControlMaster: !effectiveCmDir
+  }
 
   if (routes.length === 0) {
     const collectedAt = now()
@@ -469,7 +744,7 @@ export async function probeRemoteHost(
     attemptedTargets.push(route.display)
     const execTimeoutMs = Math.max(4000, (sshTimeoutSec + (route.jumpHost ? 6 : 4)) * 1000)
     try {
-      const args = buildSshProbeArgs(route, sshTimeoutSec)
+      const args = buildSshProbeArgs(route, sshTimeoutSec, resolvedSshOpts)
       const { stdout } = await runner('ssh', args, {
         timeout: execTimeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
@@ -520,6 +795,181 @@ export async function probeRemoteHost(
   })
 }
 
+interface HubGroup {
+  candidates: string[]
+}
+
+interface SpecHubBinding {
+  groupIndex: number
+  cacheKeys: string[]
+  isDirectHub: boolean
+}
+
+function discoverHubBindings(remoteSpecs: RemoteHostSpec[]): {
+  groups: HubGroup[]
+  bindings: Map<number, SpecHubBinding>
+} {
+  const groups: HubGroup[] = []
+  const hostToGroup = new Map<string, number>()
+
+  // 1. Discover hub groups from any jumpHost chains (e.g. gpu3_ali|gpu3>...)
+  for (const spec of remoteSpecs) {
+    const routes = resolveSpecRoutes(spec)
+    const jumpHosts = [...new Set(routes.map((r) => r.jumpHost).filter((j): j is string => Boolean(j)))]
+    if (jumpHosts.length === 0) continue
+
+    let existingIdx: number | undefined
+    for (const jh of jumpHosts) {
+      if (hostToGroup.has(jh)) {
+        existingIdx = hostToGroup.get(jh)
+        break
+      }
+    }
+
+    const groupIdx = existingIdx ?? groups.length
+    if (existingIdx === undefined) {
+      groups.push({ candidates: [] })
+    }
+    const group = groups[groupIdx]
+    for (const jh of jumpHosts) {
+      if (!group.candidates.includes(jh)) {
+        group.candidates.push(jh)
+      }
+      hostToGroup.set(jh, groupIdx)
+    }
+  }
+
+  const bindings = new Map<number, SpecHubBinding>()
+  if (groups.length === 0) return { groups, bindings }
+
+  // 2. Bind each spec (jump target or direct hub host) to its discovered hub group
+  for (let i = 0; i < remoteSpecs.length; i++) {
+    const routes = resolveSpecRoutes(remoteSpecs[i])
+    const jumpRoutes = routes.filter((r) => Boolean(r.jumpHost))
+    if (jumpRoutes.length > 0) {
+      const groupIdx = hostToGroup.get(jumpRoutes[0].jumpHost!)
+      if (groupIdx !== undefined) {
+        const cacheKeys = [...new Set(jumpRoutes.map((r) => r.target))]
+        bindings.set(i, { groupIndex: groupIdx, cacheKeys, isDirectHub: false })
+      }
+      continue
+    }
+
+    const directRoutes = routes.filter((r) => !r.jumpHost)
+    for (const dr of directRoutes) {
+      const groupIdx = hostToGroup.get(dr.target)
+      if (groupIdx !== undefined) {
+        bindings.set(i, { groupIndex: groupIdx, cacheKeys: ['local'], isDirectHub: true })
+        break
+      }
+    }
+  }
+
+  return { groups, bindings }
+}
+
+interface HubFetchResult {
+  hub: string
+  hubNowMs: number
+  payload: HubCachePayload
+  durationMs: number
+}
+
+async function fetchHubCache(
+  candidates: string[],
+  sshTimeoutSec: number,
+  runner: CommandExecFn,
+  now: () => number,
+  sshOptions?: SshProbeOptions
+): Promise<HubFetchResult | null> {
+  const startedAt = now()
+  const env = buildExecEnv()
+  const effectiveCmDir =
+    runner === defaultExecRunner
+      ? resolveSshControlMasterDir(sshOptions, true)
+      : resolveSshControlMasterDir(sshOptions, false)
+  const resolvedSshOpts: SshProbeOptions = {
+    controlMasterDir: effectiveCmDir,
+    disableControlMaster: !effectiveCmDir
+  }
+  const execTimeoutMs = Math.max(2500, Math.min(3500, Math.round(sshTimeoutSec * 500)))
+
+  for (const hub of candidates) {
+    if (!isValidSshTarget(hub)) continue
+    try {
+      const args = buildSshHubCacheArgs(hub, sshTimeoutSec, resolvedSshOpts)
+      const { stdout } = await runner('ssh', args, {
+        timeout: execTimeoutMs,
+        maxBuffer: DEFAULT_MAX_BUFFER,
+        env,
+        input: HUB_CACHE_READ_SCRIPT
+      })
+      const parsed = parseHubCacheOutput(stdout)
+      if (!parsed) {
+        // Hub answered over SSH but has no valid cache service deployed; fall back directly
+        return null
+      }
+      return {
+        hub,
+        hubNowMs: parsed.hubNowMs,
+        payload: parsed.payload,
+        durationMs: Math.max(0, now() - startedAt)
+      }
+    } catch {
+      // SSH failure on primary hub (e.g. gpu3_ali): try next fallback candidate (e.g. gpu3)
+    }
+  }
+  return null
+}
+
+function tryBuildHostFromHubCache(
+  spec: RemoteHostSpec,
+  binding: SpecHubBinding,
+  hubResult: HubFetchResult,
+  now: () => number
+): HostSnapshot | null {
+  for (const key of binding.cacheKeys) {
+    const entry = hubResult.payload.hosts[key]
+    if (!entry || entry.ok !== true) continue
+    if (typeof entry.stdout !== 'string' || !entry.stdout.trim()) continue
+    if (!Number.isFinite(entry.collectedAt)) continue
+
+    // Immune to local <-> hub clock skew: both timestamps come from the hub's own clock
+    const ageMs = hubResult.hubNowMs - entry.collectedAt
+    if (ageMs > HUB_CACHE_MAX_AGE_MS || ageMs < -60_000) continue
+
+    const connectedVia = binding.isDirectHub
+      ? `${hubResult.hub} · cache`
+      : `${hubResult.hub} → ${stripSshUser(key)} · cache`
+    const collectedAt = now()
+    const sec = splitSections(entry.stdout)
+    const detectedOs = (sec.OS || '').trim().toLowerCase()
+
+    if (detectedOs === 'darwin') {
+      return parseMacProbeOutput(entry.stdout, {
+        id: spec.id,
+        labelOverride: spec.label,
+        isLocal: false,
+        connectedVia,
+        attemptedTargets: [connectedVia],
+        collectedAt,
+        durationMs: hubResult.durationMs
+      })
+    }
+
+    return parseLinuxProbeOutput(entry.stdout, {
+      id: spec.id,
+      label: spec.label,
+      isLocal: false,
+      connectedVia,
+      attemptedTargets: [connectedVia],
+      collectedAt,
+      durationMs: hubResult.durationMs
+    })
+  }
+  return null
+}
+
 export async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -546,15 +996,46 @@ export async function collectBoardSnapshot(
   settings: PluginSettings,
   runner: CommandExecFn = defaultExecRunner,
   now: () => number = Date.now,
-  platformOverride?: string
+  platformOverride?: string,
+  sshOptions?: SshProbeOptions
 ): Promise<BoardSnapshot> {
   const remoteSpecs = parseRemoteHostSpecs(settings.remoteHosts)
-  const [localHost, remoteHosts] = await Promise.all([
+  const { groups, bindings } = discoverHubBindings(remoteSpecs)
+
+  const [localHost, hubResults] = await Promise.all([
     probeLocalHost(settings, runner, now, platformOverride),
-    mapWithConcurrency(remoteSpecs, MAX_REMOTE_CONCURRENCY, (spec) =>
-      probeRemoteHost(spec, settings.sshTimeoutSec, runner, now)
+    Promise.all(
+      groups.map((g) => fetchHubCache(g.candidates, settings.sshTimeoutSec, runner, now, sshOptions))
     )
   ])
+
+  const remoteHosts = new Array<HostSnapshot>(remoteSpecs.length)
+  const fallbackIndices: number[] = []
+
+  for (let i = 0; i < remoteSpecs.length; i++) {
+    const binding = bindings.get(i)
+    const hubRes = binding ? hubResults[binding.groupIndex] : null
+    if (binding && hubRes) {
+      const cached = tryBuildHostFromHubCache(remoteSpecs[i], binding, hubRes, now)
+      if (cached) {
+        remoteHosts[i] = cached
+        continue
+      }
+    }
+    fallbackIndices.push(i)
+  }
+
+  if (fallbackIndices.length > 0) {
+    const fallbackResults = await mapWithConcurrency(
+      fallbackIndices,
+      MAX_REMOTE_CONCURRENCY,
+      (specIdx) =>
+        probeRemoteHost(remoteSpecs[specIdx], settings.sshTimeoutSec, runner, now, sshOptions)
+    )
+    for (let j = 0; j < fallbackIndices.length; j++) {
+      remoteHosts[fallbackIndices[j]] = fallbackResults[j]
+    }
+  }
 
   const hosts = [localHost, ...remoteHosts]
   const alerts = hosts.flatMap((h) => h.alerts)

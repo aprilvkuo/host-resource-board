@@ -16,7 +16,7 @@ export const OPEN_COMMAND_ID = 'host-resource-board.open'
 export const REFRESH_COMMAND_ID = 'host-resource-board.refresh'
 
 const PLUGIN_KEY_CANDIDATES = ['aprilvkuo.host-resource-board', 'local.host-resource-board']
-const CACHE_TTL_MS = 3500
+const CACHE_TTL_MS = 4000
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   remoteHosts:
@@ -151,12 +151,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
     const settings = await readPluginSettings(orca)
     const nextSettingsKey = settingsKey(settings)
 
-    if (
-      !force &&
-      lastSnapshot &&
-      lastSettingsKey === nextSettingsKey &&
-      now() - lastSnapshot.collectedAt < CACHE_TTL_MS
-    ) {
+    // Stale-While-Revalidate: return lastSnapshot in 0ms when settings match,
+    // and silently refresh in background if older than CACHE_TTL_MS.
+    if (!force && lastSnapshot && lastSettingsKey === nextSettingsKey) {
+      if (now() - lastSnapshot.collectedAt >= CACHE_TTL_MS && !inFlight && !disposed) {
+        void collect(true).catch((err) => {
+          log(`background revalidate error: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      }
       return lastSnapshot
     }
 

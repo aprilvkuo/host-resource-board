@@ -205,6 +205,7 @@ html, body {
 .icon-spin {
   display: inline-block;
   animation: hrb-spin 0.8s linear infinite;
+  will-change: transform;
 }
 
 /* Tabs */
@@ -341,6 +342,7 @@ html, body {
   border: 1px solid var(--orca-border, #e2e8f0);
   border-radius: var(--orca-radius, 8px);
   padding: 10px 11px;
+  contain: layout style;
 }
 
 .kpi-card {
@@ -680,6 +682,7 @@ html, body {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  contain: layout style;
 }
 
 .gpu-card.idle { border-color: var(--hrb-idle-bd); }

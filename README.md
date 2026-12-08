@@ -6,18 +6,21 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
 
 ## Features
 
-- **Zero-`sudo` Local Probe (macOS & Linux)**:
-  - macOS (Apple Silicon & Intel): CPU user/sys/idle %, cores, Load Avg, Unified Memory (Wired / Compressed / Free), `memory_pressure`, Swap usage, Apple Silicon GPU (`ioreg IOAccelerator` Device/Renderer/Tiler % & unified GPU memory), Top CPU/Memory processes, and disk usage.
-- **Single-Roundtrip SSH Remote Probe**:
+- **Zero-`sudo` Fast Local Probe (macOS & Linux)**:
+  - macOS (Apple Silicon & Intel): sub-150ms local probe using Node `os.cpus()` tick deltas + `vm_stat` + `sysctl` + `memory_pressure -Q` + parallel `ioreg`/`ps` (no slow `top -l 2 -s 1`), capturing CPU user/sys/idle %, cores, Load Avg, Unified Memory (Wired / Compressed / Free), Swap usage, Apple Silicon GPU (`ioreg IOAccelerator`), Top CPU/Memory processes, and disk usage.
+- **Hub Cluster Cache (Plan A2) + SSH ControlMaster + Seamless Fallback**:
+  - Optional zero-dependency hub cache daemon (`scripts/hrb-cache-daemon.py` + `scripts/install-gpu3-cache.sh`) runs on the SSH jump hub (`gpu3`), polling local + intranet hosts every ~4s over daemon-private SSH ControlMaster sockets and atomically publishing `/dev/shm/hrb-cache-<user>/cluster-v1.json`.
+  - Plugin automatically detects host groups sharing a hub, reads the full 5-host / 36-GPU cluster snapshot in **1 multiplexed SSH roundtrip (~220ms)** with hub-clock freshness validation (`<= 30s`, immune to client-hub clock skew), and transparently falls back to live SSH probes whenever the cache is missing, stale, or not deployed.
   - Auto-detects remote OS (`uname -s`): supports both **Linux + NVIDIA (`nvidia-smi`)** and **remote macOS** hosts.
-  - Real-time CPU % via dual `/proc/stat` sampling, Load Avg anomaly detection, RAM/Cache/Swap, safe block-filesystem `df` (avoids hanging on stale NFS/FUSE mounts), and per-GPU compute utilization, memory controller utilization (`utilization.memory`), VRAM, temperature, power/TDP %, **5-tier shared-scheduling GPU states** (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) with rolling low-compute duration tracking, plus PID/user/command process attribution.
-  - Supports direct `primary|fallback` SSH routing (e.g. `gpu3=gpu3_ali|gpu3`), **jump-host SSH routing (`jump>target`)** with fallback (e.g. `gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52`) using stdin-piped `sh -s` execution with strict target validation, and per-host fault isolation.
-- **Interactive Orca Sidebar Panel (`Host Resources`)**:
+  - Real-time CPU % via `/proc/stat` delta sampling, Load Avg anomaly detection, RAM/Cache/Swap, safe block-filesystem `df` (avoids hanging on stale NFS/FUSE mounts), and per-GPU compute utilization, memory controller utilization (`utilization.memory`), VRAM, temperature, power/TDP %, **5-tier shared-scheduling GPU states** (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) with rolling low-compute duration tracking, plus PID/user/command process attribution.
+  - Supports direct `primary|fallback` SSH routing (e.g. `gpu3=gpu3_ali|gpu3`), **jump-host SSH routing (`jump>target`)** with fallback (e.g. `gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52`) using stdin-piped `sh -s` execution with plugin-scoped SSH `ControlMaster` reuse, strict target validation, and per-host fault isolation.
+- **Smooth, Jank-Free Orca Sidebar Panel (`Host Resources`)**:
+  - Instant 0ms panel open via worker Stale-While-Revalidate caching + background refresh.
+  - Zero-dependency in-place DOM morphing (replaces full `innerHTML` rebuilds), render deduplication, isolated button-only loading state updates, and single worker-driven push rhythm with passive watchdog fallback — preserving scroll position, `<details>` open state, hover, and focus across live refreshes.
   - Native Orca light/dark theme adaptation (`--orca-*` variables).
   - Switch between Overview / Local Host / Each Remote Host.
   - Toggle NVIDIA GPU view between **Card Matrix** and **Detail Table**.
-  - Collapsible Top CPU/Memory processes & disk usage (preserves expanded state across live refreshes).
-  - Manual refresh, auto-refresh pause/resume, and automatic polling pause on `visibilitychange`.
+  - Manual refresh, auto-refresh pause/resume (ignoring pushes while paused without impacting status bar), and automatic pause on `visibilitychange`.
 - **Live Status Bar Item**:
   - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共/8 · gpu52 1空/6`, automatically switching to cluster overview `Mac 24% · 5机GPU 7空+8共享/36` when monitoring 3+ GPU hosts) with full per-host 5-tier breakdown in the hover tooltip and warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
 
@@ -82,7 +85,23 @@ Configure under **Settings → Plugins → Host Resource Board**:
 - `Host Resource Board: Open Panel` (`host-resource-board.open`)
 - `Host Resource Board: Refresh All Hosts` (`host-resource-board.refresh`)
 
+## Optional Hub Cache Daemon (Plan A2, `gpu3`)
+
+To cut 5-host / 36-GPU cluster collection latency from ~4s to ~230ms without installing anything on internal GPU nodes (`gpu52`/`gpu16`/`gpu224`/`gpu81`), deploy the lightweight user systemd service on the SSH hub (`gpu3`):
+
+```bash
+bash scripts/install-gpu3-cache.sh
+```
+
+The daemon (`scripts/hrb-cache-daemon.py`) uses only the Python 3 standard library, maintains private SSH ControlMaster connections to intranet nodes, eliminates `sleep 0.3` via in-memory `/proc/stat` deltas, runs `nvidia-smi` queries in parallel, and atomically publishes `/dev/shm/hrb-cache-<user>/cluster-v1.json` (`0700` dir / `0600` file). Clients automatically read it when fresh (`<= 30s` on hub clock) and fall back to live SSH probes otherwise.
+
 ## Changelog
+
+### v0.4.0
+- **Hub Cluster Cache (Plan A2) + SSH ControlMaster**: Added `scripts/hrb-cache-daemon.py`, `scripts/host-resource-board-cache.service`, and `scripts/install-gpu3-cache.sh` for zero-dependency hub-side caching on `gpu3` (zero intrusion on internal GPU nodes). Added plugin-scoped short-path SSH `ControlMaster` reuse (`/tmp/hrb-cm-<uid>/%C`) and single-roundtrip hub cache reading with hub-clock freshness check (`<= 30s`, immune to clock skew) and seamless per-host fallback to live SSH probes, cutting 6-host / 36-GPU refresh latency from ~4s to ~230ms.
+- **Sub-150ms Local macOS Probe**: Replaced the blocking `top -l 2 -n 0 -s 1` (~1.9s) call on local macOS hosts with Node `os.cpus()` tick deltas + `vm_stat` + parallel `ioreg`/`ps` (`MAC_FAST_PROBE_SCRIPT`), cutting local Mac probing to ~50–120ms while maintaining 100% backward compatibility with legacy `===TOP===` outputs.
+- **Instant Open & Jank-Free Panel Rendering**: Added Stale-While-Revalidate in `src/worker.ts` (0ms cached return + background refresh), removed the competing 15s frontend poll timer in favor of worker-driven `resources.updated` pushes with a passive watchdog, isolated refresh-button loading updates, added render deduplication, and replaced full `root.innerHTML` rebuilds with a zero-dependency keyed DOM morpher preserving scroll position, `<details>` state, hover, and focus.
+- Strictly preserved `capabilities: ["settings:own"]` and existing `settings` schema for zero-approval updates.
 
 ### v0.3.1
 - Added `gpu81` (`8×A100-SXM4-80GB`, `gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81`) to the default `remoteHosts` cluster for **6-host / 36-GPU** monitoring out of the box (`local` + `gpu3` + `gpu52` + `gpu16` + `gpu224` + `gpu81`), keeping `capabilities` strictly unchanged (`settings:own`).
