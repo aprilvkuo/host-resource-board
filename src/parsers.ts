@@ -1193,8 +1193,14 @@ export function buildStatusBarSummary(
         .slice(0, 2)
         .map((a) => a.title)
         .join(' / ')}`
+      const shortAlert = `⚠ ${snapshot.alerts.length}项告警: ${snapshot.alerts[0].title}`
+      const tinyAlert = `⚠ ${snapshot.alerts.length}项告警`
       if (hostSection.length + 1 + alertSummary.length <= MAX_TOOLTIP_LEN) {
         rawTooltip = `${hostSection}\n${alertSummary}`
+      } else if (hostSection.length + 1 + shortAlert.length <= MAX_TOOLTIP_LEN) {
+        rawTooltip = `${hostSection}\n${shortAlert}`
+      } else if (hostSection.length + 1 + tinyAlert.length <= MAX_TOOLTIP_LEN) {
+        rawTooltip = `${hostSection}\n${tinyAlert}`
       }
     } else {
       const alertLines = ['---']

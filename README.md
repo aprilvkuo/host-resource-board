@@ -19,7 +19,7 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
   - Collapsible Top CPU/Memory processes & disk usage (preserves expanded state across live refreshes).
   - Manual refresh, auto-refresh pause/resume, and automatic polling pause on `visibilitychange`.
 - **Live Status Bar Item**:
-  - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共/8 · gpu52 1空/6`, automatically switching to cluster overview `Mac 24% · 4机GPU 5空+8共享/28` when monitoring 3+ GPU hosts) with full per-host 5-tier breakdown in the hover tooltip and warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
+  - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共/8 · gpu52 1空/6`, automatically switching to cluster overview `Mac 24% · 5机GPU 7空+8共享/36` when monitoring 3+ GPU hosts) with full per-host 5-tier breakdown in the hover tooltip and warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
 
 ## 5-Tier GPU Status Model (Shared-Scheduling View)
 
@@ -61,7 +61,7 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `remoteHosts` | string | `gpu3=gpu3_ali\|gpu3, gpu52=gpu3_ali\|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali\|gpu3>root@172.28.4.16, gpu224=gpu3_ali\|gpu3>root@172.27.128.224` | Comma-separated SSH hosts. Supports `Label=primary\|fallback` and jump-host `Label=jump1\|jump2>user@target` syntax. Leave blank for local host only. |
+| `remoteHosts` | string | `gpu3=gpu3_ali\|gpu3, gpu52=gpu3_ali\|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali\|gpu3>root@172.28.4.16, gpu224=gpu3_ali\|gpu3>root@172.27.128.224, gpu81=gpu3_ali\|gpu3>guohongjie@172.28.4.81` | Comma-separated SSH hosts. Supports `Label=primary\|fallback` and jump-host `Label=jump1\|jump2>user@target` syntax. Leave blank for local host only. |
 | `refreshIntervalSec` | number | `15` | Polling interval in seconds (`5`–`300`). |
 | `sshTimeoutSec` | number | `6` | Per-host SSH connection timeout in seconds (`2`–`30`). |
 | `localHostLabel` | string | `""` | Custom display name for the local machine (auto-detects e.g. `Mac mini (M4)` or `MacBook Pro` when blank). |
@@ -69,11 +69,11 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 ### Example Configurations
 
-- **Default (5-host / 28-GPU cluster: local Mac + `gpu3` + `gpu52` + `gpu16` + `gpu224`)**:
-  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224`
+- **Default (6-host / 36-GPU cluster: local Mac + `gpu3` + `gpu52` + `gpu16` + `gpu224` + `gpu81`)**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81`
   - Works out of the box on any Mac mini / MacBook Pro that has `gpu3_ali`/`gpu3` SSH access — no separate SSH config or keys for internal GPU nodes needed on the client.
-- **MacBook Pro monitoring local MBP + 4 GPU nodes + Mac mini**:
-  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, Mac mini=mac-mini`
+- **MacBook Pro monitoring local MBP + 5 GPU nodes + Mac mini**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, Mac mini=mac-mini`
 - **Dual-host lightweight setup (`local` + `gpu3` only)**:
   - `remoteHosts`: `gpu3=gpu3_ali|gpu3`
 
@@ -83,6 +83,11 @@ Configure under **Settings → Plugins → Host Resource Board**:
 - `Host Resource Board: Refresh All Hosts` (`host-resource-board.refresh`)
 
 ## Changelog
+
+### v0.3.1
+- Added `gpu81` (`8×A100-SXM4-80GB`, `gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81`) to the default `remoteHosts` cluster for **6-host / 36-GPU** monitoring out of the box (`local` + `gpu3` + `gpu52` + `gpu16` + `gpu224` + `gpu81`), keeping `capabilities` strictly unchanged (`settings:own`).
+- Raised `MAX_REMOTE_CONCURRENCY` to `5` so all 5 remote GPU servers complete in a single parallel probe wave with strict timeout & process-group cleanup.
+- Refined 6-host UI layout (symmetric 3×2 KPI grid using a compact local Mac card alongside all 5 GPU node cards) and 6-host status bar tooltip packing (`<= 256` chars with all 6 hosts + alert count).
 
 ### v0.3.0
 - Added native **jump-host SSH probing (`jump>target` and `primary|fallback>target`)** so internal GPU nodes (`gpu52` 6×H100, `gpu16` 8×A100, `gpu224` 6×RTX 3090) work out of the box via `gpu3_ali|gpu3` without per-client `~/.ssh/config` setup.

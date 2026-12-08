@@ -30,7 +30,7 @@ export type CommandExecFn = (
 ) => Promise<{ stdout: string; stderr: string }>
 
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024
-export const MAX_REMOTE_CONCURRENCY = 4
+export const MAX_REMOTE_CONCURRENCY = 5
 
 export const MAC_PROBE_SCRIPT = [
   'export LC_ALL=C LANG=C',

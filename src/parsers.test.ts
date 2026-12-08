@@ -994,25 +994,27 @@ test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 4+ host clus
   assert.ok(s3.tooltip.includes('gpu3:'))
   assert.ok(s3.tooltip.includes('gpu52:'))
 
-  // 5-host / 4-GPU-node cluster triggers cluster overview status bar format (e.g. `4机GPU X空+Y共享/N`)
+  // 6-host / 5-GPU-node cluster triggers cluster overview status bar format (e.g. `5机GPU X空+Y共享/N`)
   const gpu16: HostSnapshot = { ...gpu3, id: 'remote:gpu16', label: 'gpu16' }
   const gpu224: HostSnapshot = { ...gpu52, id: 'remote:gpu224', label: 'gpu224' }
-  const board5: BoardSnapshot = {
+  const gpu81: HostSnapshot = { ...gpu3, id: 'remote:gpu81', label: 'gpu81' }
+  const board6: BoardSnapshot = {
     collectedAt: 1796100000000,
     refreshIntervalSec: 15,
-    hosts: [mac, gpu3, gpu52, gpu16, gpu224],
-    alerts: []
+    hosts: [mac, gpu3, gpu52, gpu16, gpu224, gpu81],
+    alerts: [...mac.alerts, ...gpu3.alerts, ...gpu52.alerts]
   }
-  const s5 = buildStatusBarSummary(board5, true)
-  assert.ok(s5.text.length <= 60)
-  assert.ok(s5.tooltip.length <= 256)
-  assert.ok(s5.text.includes('Mac 13%'))
-  assert.ok(s5.text.includes('4机GPU 4空+2共享/20'))
-  assert.ok(s5.tooltip.includes('Mac:'))
-  assert.ok(s5.tooltip.includes('gpu3:'))
-  assert.ok(s5.tooltip.includes('gpu52:'))
-  assert.ok(s5.tooltip.includes('gpu16:'))
-  assert.ok(s5.tooltip.includes('gpu224:'))
+  const s6 = buildStatusBarSummary(board6, true)
+  assert.ok(s6.text.length <= 60)
+  assert.ok(s6.tooltip.length <= 256)
+  assert.ok(s6.text.includes('Mac 13%'))
+  assert.ok(s6.text.includes('5机GPU 5空+3共享/24'))
+  assert.ok(s6.tooltip.includes('Mac:'))
+  assert.ok(s6.tooltip.includes('gpu3:'))
+  assert.ok(s6.tooltip.includes('gpu52:'))
+  assert.ok(s6.tooltip.includes('gpu16:'))
+  assert.ok(s6.tooltip.includes('gpu224:'))
+  assert.ok(s6.tooltip.includes('gpu81:'))
 })
 
 test('parseLinuxProbeOutput parses Chinese-locale free output (gpu224 fallback) and mapWithConcurrency caps parallelism', async () => {

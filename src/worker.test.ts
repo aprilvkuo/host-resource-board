@@ -234,13 +234,13 @@ test('worker isolates offline remote host without failing local host snapshot', 
   await worker.deactivate()
 })
 
-test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 via jump SSH) and updates cluster status bar', async () => {
+test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 + gpu81 via jump SSH) and updates cluster status bar', async () => {
   let cleanup: (() => void) | null = null
   const host = mockHost({
     capabilities: ['settings:own'],
     settings: {
       remoteHosts:
-        'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224',
+        'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81',
       refreshIntervalSec: 15,
       sshTimeoutSec: 6,
       localHostLabel: '',
@@ -281,6 +281,12 @@ test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
                 stderr: ''
               }
             }
+            if (args.includes('guohongjie@172.28.4.81')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-081'),
+                stderr: ''
+              }
+            }
             return { stdout: MOCK_LINUX_OUT, stderr: '' }
           }
           return { stdout: '', stderr: '' }
@@ -294,7 +300,7 @@ test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
 
   const worker = await mountWorker(mockMain, { host })
   const snap = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
-  assert.equal(snap.hosts.length, 5)
+  assert.equal(snap.hosts.length, 6)
   assert.equal(snap.hosts[0].isLocal, true)
   assert.equal(snap.hosts[1].label, 'gpu3')
   assert.equal(snap.hosts[1].connectedVia, 'gpu3_ali')
@@ -305,6 +311,9 @@ test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
   assert.equal(snap.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16')
   assert.equal(snap.hosts[4].label, 'gpu224')
   assert.equal(snap.hosts[4].connectedVia, 'gpu3_ali → 172.27.128.224')
+  assert.equal(snap.hosts[5].label, 'gpu81')
+  assert.equal(snap.hosts[5].hostname, 'ucloud-wlcb-gpu-081')
+  assert.equal(snap.hosts[5].connectedVia, 'gpu3_ali → 172.28.4.81')
 
   const sbCalls = worker.host.callsOf('statusBar.update')
   assert.equal(sbCalls.length, 1)
@@ -316,11 +325,13 @@ test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
     tooltip?: string
   }
   const sbPayload = sbCall.params ?? sbCall.input ?? sbCall.args ?? sbCall
-  assert.ok(String(sbPayload.text || '').includes('4机GPU 4空/8'))
+  assert.ok(String(sbPayload.text || '').includes('5机GPU 5空/10'))
+  assert.ok(String(sbPayload.tooltip || '').length <= 256)
   assert.ok(String(sbPayload.tooltip || '').includes('gpu3:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu52:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu16:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu224:'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu81:'))
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

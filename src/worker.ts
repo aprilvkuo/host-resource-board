@@ -20,7 +20,7 @@ const CACHE_TTL_MS = 3500
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   remoteHosts:
-    'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224',
+    'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81',
   refreshIntervalSec: 15,
   sshTimeoutSec: 6,
   localHostLabel: '',

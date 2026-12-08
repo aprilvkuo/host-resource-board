@@ -244,6 +244,7 @@
   function renderKpis(hosts) {
     const cards = []
     const isMultiHost = hosts.length >= 3
+    const compactLocalMac = hosts.length >= 6
 
     for (const h of hosts) {
       if (!h.online) {
@@ -260,15 +261,25 @@
       if (h.platform === 'macos') {
         const cpuDot = h.cpu && h.cpu.usagePct >= 85 ? 'dot-warn' : 'dot-ok'
         const memWarn = h.alerts.some((a) => a.title.includes('内存'))
-        if (isMultiHost && !h.isLocal) {
+        if (isMultiHost && (!h.isLocal || compactLocalMac)) {
           const sev = hostSeverity(h)
           const dotCls = sev === 'danger' ? 'dot-danger' : sev === 'warn' ? 'dot-warn' : 'dot-ok'
           const gpuPart = h.appleGpu ? ` · GPU ${h.appleGpu.deviceUtilPct}%` : ''
+          const pressurePart =
+            h.memory && h.memory.pressureFreePct !== undefined
+              ? `可用 ${h.memory.pressureFreePct}%`
+              : ''
+          const swapPart =
+            h.memory && h.memory.swapTotalBytes > 0 ? `Swap ${Math.round(h.memory.swapUsedPct)}%` : ''
           cards.push(`
             <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
               <div class="kpi-label"><span>${escapeHtml(h.label)}</span><span class="dot ${dotCls}"></span></div>
-              <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'} / ${h.memory ? h.memory.usedPct.toFixed(0) + '%' : '--'}</div>
-              <div class="kpi-sub">${h.memory ? escapeHtml(fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes)) : ''}${escapeHtml(gpuPart)}</div>
+              <div class="kpi-val-row">
+                <div class="kpi-val mono">${h.cpu ? `CPU ${h.cpu.usagePct.toFixed(0)}%` : '--'}</div>
+                <span class="badge kpi-pill mono">${h.memory ? escapeHtml(fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes)) : '--'}</span>
+              </div>
+              <div class="kpi-sub">${escapeHtml([pressurePart, swapPart].filter(Boolean).join(' · ') + gpuPart)}</div>
+              <div class="kpi-sub kpi-sub-secondary mono">${h.cpu ? `${h.cpu.cores}核 · Load ${h.cpu.loadAvg[0].toFixed(1)}/${h.cpu.loadAvg[1].toFixed(1)}` : ''}</div>
             </div>
           `)
           continue
@@ -940,7 +951,7 @@
         </div>
         <div class="footer-meta">
           <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
-          <span class="mono">Host Resource Board v0.3.0</span>
+          <span class="mono">Host Resource Board v0.3.1</span>
         </div>
       </div>
     `
