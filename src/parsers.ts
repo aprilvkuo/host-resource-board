@@ -1,0 +1,877 @@
+import type {
+  AppleGpuMetrics,
+  BoardSnapshot,
+  CpuMetrics,
+  DiskMetrics,
+  GpuProcessInfo,
+  HostAlert,
+  HostSnapshot,
+  MemoryMetrics,
+  NvidiaGpuMetrics,
+  NvidiaGpuState,
+  ProcessInfo,
+  RemoteHostSpec,
+  StatusBarSummary
+} from './types'
+
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._:@-]+$/
+
+const MAC_MODEL_MAP: Array<[RegExp, string]> = [
+  [/^Mac16,(10|11)$/i, 'Mac mini'],
+  [/^Mac14,(3|12)$/i, 'Mac mini'],
+  [/^Macmini/i, 'Mac mini'],
+  [/^Mac16,(1|5|6|7|8)$/i, 'MacBook Pro'],
+  [/^Mac15,(3|6|7|8|9|10|11)$/i, 'MacBook Pro'],
+  [/^Mac14,(5|6|7|9|10)$/i, 'MacBook Pro'],
+  [/^MacBookPro/i, 'MacBook Pro'],
+  [/^Mac16,(12|13)$/i, 'MacBook Air'],
+  [/^Mac15,(12|13)$/i, 'MacBook Air'],
+  [/^Mac14,(2|15)$/i, 'MacBook Air'],
+  [/^MacBookAir/i, 'MacBook Air'],
+  [/^Mac14,(13|14)$/i, 'Mac Studio'],
+  [/^Mac13,(1|2)$/i, 'Mac Studio'],
+  [/^Mac16,(2|3)$/i, 'iMac'],
+  [/^Mac15,(4|5)$/i, 'iMac'],
+  [/^iMac/i, 'iMac'],
+  [/^Mac14,8$/i, 'Mac Pro']
+]
+
+export function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
+}
+
+export function round1(n: number): number {
+  if (!Number.isFinite(n)) return 0
+  return Math.round(n * 10) / 10
+}
+
+export function parseSizeToBytes(raw: string): number {
+  const m = raw.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?)(?:i?B)?$/i)
+  if (!m) return 0
+  const value = Number(m[1])
+  const unit = (m[2] || '').toUpperCase()
+  const mult: Record<string, number> = {
+    '': 1,
+    K: 1024,
+    M: 1024 ** 2,
+    G: 1024 ** 3,
+    T: 1024 ** 4,
+    P: 1024 ** 5,
+    E: 1024 ** 6
+  }
+  return Math.round(value * (mult[unit] ?? 1))
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let idx = 0
+  let v = bytes
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx++
+  }
+  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[idx]}`
+}
+
+export function formatGiB(bytes: number): string {
+  const gib = bytes / 1024 ** 3
+  if (gib >= 1024) return `${(gib / 1024).toFixed(1)} TB`
+  if (gib >= 100) return `${gib.toFixed(0)} GB`
+  if (gib >= 10) return `${gib.toFixed(1)} GB`
+  return `${gib.toFixed(2)} GB`
+}
+
+export function formatMiBAsGiB(mib: number): string {
+  const gib = mib / 1024
+  if (gib >= 10) return `${gib.toFixed(1)}G`
+  if (gib >= 1) return `${gib.toFixed(1)}G`
+  return `${Math.round(mib)}M`
+}
+
+export function deriveRemoteLabel(candidates: string[]): string {
+  if (candidates.length === 0) return 'remote'
+  if (candidates.length === 1) {
+    return candidates[0].replace(/_(ali|frp|ts|tailscale|direct|backup)$/i, '') || candidates[0]
+  }
+  // If e.g. ['gpu3_ali', 'gpu3'], prefer the concise base alias 'gpu3'
+  const sorted = [...candidates].sort((a, b) => a.length - b.length)
+  const shortest = sorted[0]
+  if (candidates.every((c) => c === shortest || c.startsWith(`${shortest}_`) || c.startsWith(`${shortest}-`))) {
+    return shortest
+  }
+  return candidates[0].replace(/_(ali|frp|ts|tailscale|direct|backup)$/i, '') || candidates[0]
+}
+
+export function parseRemoteHostSpecs(raw: string): RemoteHostSpec[] {
+  if (!raw || typeof raw !== 'string') return []
+  const items = raw
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const seenIds = new Set<string>()
+  const result: RemoteHostSpec[] = []
+
+  for (const item of items) {
+    let explicitLabel = ''
+    let hostPart = item
+    const eqIdx = item.indexOf('=')
+    if (eqIdx > 0) {
+      explicitLabel = item.slice(0, eqIdx).trim()
+      hostPart = item.slice(eqIdx + 1).trim()
+    }
+
+    const candidates = hostPart
+      .split('|')
+      .map((c) => c.trim())
+      .filter((c) => c.length > 0 && SAFE_SSH_HOST_RE.test(c))
+
+    if (candidates.length === 0) continue
+
+    const label = explicitLabel || deriveRemoteLabel(candidates)
+    const baseId = `remote:${label.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`
+    let id = baseId
+    let suffix = 2
+    while (seenIds.has(id)) {
+      id = `${baseId}-${suffix++}`
+    }
+    seenIds.add(id)
+
+    result.push({ id, label, candidates })
+  }
+
+  return result
+}
+
+export function friendlyMacModel(hwModel: string, cpuBrand: string, hostname: string): string {
+  const trimmedModel = hwModel.trim()
+  let family = ''
+  for (const [re, name] of MAC_MODEL_MAP) {
+    if (re.test(trimmedModel)) {
+      family = name
+      break
+    }
+  }
+  if (!family) {
+    if (/macbook/i.test(hostname)) family = 'MacBook'
+    else if (/mac-?mini/i.test(hostname)) family = 'Mac mini'
+    else if (/studio/i.test(hostname)) family = 'Mac Studio'
+    else family = trimmedModel || hostname || 'macOS'
+  }
+
+  const chipMatch = cpuBrand.match(/Apple\s+(M\d+(?:\s+(?:Pro|Max|Ultra))?)/i)
+  if (chipMatch) {
+    return `${family} (${chipMatch[1]})`
+  }
+  return family
+}
+
+export function classifyNvidiaGpu(
+  utilPct: number,
+  usedMiB: number
+): { state: NvidiaGpuState; label: string } {
+  if (utilPct >= 50) return { state: 'hot', label: '满载计算' }
+  if (utilPct >= 10) return { state: 'light', label: '轻载' }
+  if (usedMiB > 0) return { state: 'hold', label: '常驻待机' }
+  return { state: 'free', label: '完全空闲' }
+}
+
+export function splitSections(raw: string): Record<string, string> {
+  const sections: Record<string, string> = {}
+  let currentKey = ''
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  for (const line of lines) {
+    const m = line.match(/^===([A-Z0-9_]+)===$/)
+    if (m) {
+      currentKey = m[1]
+      if (!(currentKey in sections)) sections[currentKey] = ''
+      continue
+    }
+    if (currentKey) {
+      sections[currentKey] += (sections[currentKey] ? '\n' : '') + line
+    }
+  }
+  return sections
+}
+
+function parseLoadAvg(text: string): [number, number, number] {
+  const nums = text.match(/[0-9]+(?:\.[0-9]+)?/g)
+  if (!nums || nums.length < 3) return [0, 0, 0]
+  return [Number(nums[0]), Number(nums[1]), Number(nums[2])]
+}
+
+function parsePsLines(text: string, limit = 5): ProcessInfo[] {
+  const out: ProcessInfo[] = []
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    // pid user pcpu pmem rss comm...
+    const m = line.match(/^(\d+)\s+(\S+)\s+([0-9.]+)\s+([0-9.]+)\s+(\d+)\s+(.+)$/)
+    if (!m) continue
+    const pid = Number(m[1])
+    const user = m[2]
+    const cpuPct = round1(Number(m[3]))
+    const memPct = round1(Number(m[4]))
+    const rssBytes = Number(m[5]) * 1024
+    const name = m[6].trim()
+    out.push({ pid, user, cpuPct, memPct, rssBytes, name })
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+function parseDfLines(text: string, isMac: boolean): DiskMetrics[] {
+  const disks: DiskMetrics[] = []
+  const seenMounts = new Set<string>()
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('Filesystem')) continue
+    const parts = line.split(/\s+/)
+    if (parts.length < 6) continue
+    const filesystem = parts[0]
+    const totalKb = Number(parts[1])
+    const usedKb = Number(parts[2])
+    const availKb = Number(parts[3])
+    if (!Number.isFinite(totalKb) || totalKb <= 0) continue
+
+    // macOS `df -k` has iused/ifree/%iused before mount point; Linux `df -kP` has mount at index 5
+    const capIdx = parts.findIndex((p, i) => i >= 4 && p.endsWith('%'))
+    if (capIdx < 0) continue
+    const usedPct = Number(parts[capIdx].replace('%', ''))
+    const mount = isMac ? parts.slice(parts.length - 1).join(' ') : parts.slice(5).join(' ')
+    const normalizedMount = mount.trim()
+    if (!normalizedMount || seenMounts.has(normalizedMount)) continue
+    seenMounts.add(normalizedMount)
+
+    disks.push({
+      mount: normalizedMount,
+      filesystem,
+      totalBytes: totalKb * 1024,
+      usedBytes: usedKb * 1024,
+      availBytes: availKb * 1024,
+      usedPct: Number.isFinite(usedPct) ? usedPct : round1((usedKb / totalKb) * 100)
+    })
+  }
+  return disks
+}
+
+function extractShortProcessName(processName: string, fullArgs?: string): string {
+  const trimmedName = processName.trim()
+  if (/VLLM::/i.test(trimmedName)) return trimmedName
+  const base = trimmedName.split('/').pop() || trimmedName
+
+  if (fullArgs) {
+    const args = fullArgs.trim()
+    if (/VLLM::/i.test(args)) {
+      const m = args.match(/VLLM::\S+/i)
+      if (m) return m[0]
+    }
+    if (/^python/i.test(base)) {
+      // Extract meaningful script or module from python command line
+      const modMatch = args.match(/\s-m\s+([^\s]+)/)
+      if (modMatch) return `python -m ${modMatch[1].slice(0, 28)}`
+      const pyFile = args.match(/([^\s/]+\.py)\b/)
+      if (pyFile) return `${base} (${pyFile[1]})`
+    }
+  }
+  return base
+}
+
+function summarizeGpuProcesses(procs: GpuProcessInfo[]): string {
+  if (procs.length === 0) return '空闲'
+  const groups = new Map<string, { name: string; user: string; count: number; totalMiB: number }>()
+  for (const p of procs) {
+    const key = `${p.name}@@${p.user}`
+    const prev = groups.get(key)
+    if (prev) {
+      prev.count += 1
+      prev.totalMiB += p.usedMiB
+    } else {
+      groups.set(key, { name: p.name, user: p.user, count: 1, totalMiB: p.usedMiB })
+    }
+  }
+  const sorted = [...groups.values()].sort((a, b) => b.totalMiB - a.totalMiB)
+  return sorted
+    .slice(0, 3)
+    .map((g) => {
+      const prefix = g.count > 1 ? `${g.count}× ` : ''
+      const userPart = g.user && g.user !== 'unknown' ? `${g.user}, ` : ''
+      return `${prefix}${g.name} (${userPart}${formatMiBAsGiB(g.totalMiB)})`
+    })
+    .join(' + ')
+}
+
+export function parseMacProbeOutput(
+  raw: string,
+  meta: {
+    id: string
+    labelOverride?: string
+    isLocal: boolean
+    connectedVia?: string
+    attemptedTargets?: string[]
+    collectedAt: number
+    durationMs: number
+  }
+): HostSnapshot {
+  const sec = splitSections(raw)
+  const sysLines = (sec.SYS || '').split('\n').map((l) => l.trim())
+  const hostname = sysLines[0] || 'macOS'
+  const hwModel = sysLines[1] || ''
+  const cpuBrand = sysLines[2] || 'Apple Silicon'
+  const cores = Math.max(1, Number(sysLines[3]) || 1)
+  const totalMemBytes = Number(sysLines[4]) || 0
+
+  const loadAvg = parseLoadAvg(sec.LOAD || sec.TOP || '')
+
+  // Parse CPU usage from the LAST `CPU usage:` line of `top -l 2 -n 0 -s 1`
+  const topLines = (sec.TOP || '').split('\n')
+  const cpuLines = topLines.filter((l) => /CPU usage:/i.test(l))
+  const lastCpuLine = cpuLines[cpuLines.length - 1] || ''
+  const cpuMatch = lastCpuLine.match(
+    /CPU usage:\s*([0-9.]+)%\s*user,\s*([0-9.]+)%\s*sys,\s*([0-9.]+)%\s*idle/i
+  )
+  const userPct = cpuMatch ? round1(Number(cpuMatch[1])) : 0
+  const sysPct = cpuMatch ? round1(Number(cpuMatch[2])) : 0
+  const idlePct = cpuMatch ? round1(Number(cpuMatch[3])) : 100
+  const usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+
+  const cpu: CpuMetrics = {
+    usagePct,
+    userPct,
+    sysPct,
+    idlePct,
+    cores,
+    model: cpuBrand,
+    loadAvg
+  }
+
+  // Parse PhysMem from last `PhysMem:` line
+  const physLines = topLines.filter((l) => /PhysMem:/i.test(l))
+  const lastPhysLine = physLines[physLines.length - 1] || ''
+  const physMatch = lastPhysLine.match(
+    /PhysMem:\s*([0-9.]+[KMGT]?)\s*used\s*\(([^)]+)\),\s*([0-9.]+[KMGT]?)\s*unused/i
+  )
+  let usedBytes = 0
+  let wiredBytes = 0
+  let compressedBytes = 0
+  let freeBytes = 0
+  if (physMatch) {
+    usedBytes = parseSizeToBytes(physMatch[1])
+    const detail = physMatch[2]
+    const wiredM = detail.match(/([0-9.]+[KMGT]?)\s*wired/i)
+    const compM = detail.match(/([0-9.]+[KMGT]?)\s*compressor/i)
+    if (wiredM) wiredBytes = parseSizeToBytes(wiredM[1])
+    if (compM) compressedBytes = parseSizeToBytes(compM[1])
+    freeBytes = parseSizeToBytes(physMatch[3])
+  }
+  const effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : usedBytes + freeBytes
+  if (effectiveTotalBytes > 0 && usedBytes > effectiveTotalBytes) {
+    usedBytes = Math.max(0, effectiveTotalBytes - freeBytes)
+  }
+  const usedPct = effectiveTotalBytes > 0 ? round1((usedBytes / effectiveTotalBytes) * 100) : 0
+
+  // Parse memory_pressure -Q
+  const pressureMatch = (sec.PRESSURE || '').match(/memory free percentage:\s*([0-9]+)%/i)
+  const pressureFreePct = pressureMatch ? Number(pressureMatch[1]) : undefined
+
+  // Parse vm.swapusage
+  const swapText = sec.SWAP || ''
+  const swapTotalM = swapText.match(/total\s*=\s*([0-9.]+[KMGT]?)/i)
+  const swapUsedM = swapText.match(/used\s*=\s*([0-9.]+[KMGT]?)/i)
+  const swapTotalBytes = swapTotalM ? parseSizeToBytes(swapTotalM[1]) : 0
+  const swapUsedBytes = swapUsedM ? parseSizeToBytes(swapUsedM[1]) : 0
+  const swapUsedPct = swapTotalBytes > 0 ? round1((swapUsedBytes / swapTotalBytes) * 100) : 0
+
+  const memory: MemoryMetrics = {
+    totalBytes: effectiveTotalBytes,
+    usedBytes,
+    usedPct,
+    freeBytes,
+    availablePct: pressureFreePct,
+    wiredBytes,
+    compressedBytes,
+    pressureFreePct,
+    swapTotalBytes,
+    swapUsedBytes,
+    swapUsedPct
+  }
+
+  // Parse Apple Silicon GPU from ioreg IOAccelerator
+  const gpuText = sec.GPU || ''
+  let appleGpu: AppleGpuMetrics | undefined
+  const devUtilM = gpuText.match(/"Device Utilization %"\s*=\s*(\d+)/)
+  const renUtilM = gpuText.match(/"Renderer Utilization %"\s*=\s*(\d+)/)
+  const tilUtilM = gpuText.match(/"Tiler Utilization %"\s*=\s*(\d+)/)
+  const inUseM = gpuText.match(/"In use system memory"\s*=\s*(\d+)/)
+  const allocM = gpuText.match(/"Alloc system memory"\s*=\s*(\d+)/)
+  const gpuModelM = gpuText.match(/"model"\s*=\s*"([^"]+)"/)
+  const gpuCoresM = gpuText.match(/"gpu-core-count"\s*=\s*(\d+)/)
+
+  if (devUtilM || inUseM || allocM) {
+    appleGpu = {
+      model: gpuModelM ? gpuModelM[1] : cpuBrand,
+      cores: gpuCoresM ? Number(gpuCoresM[1]) : undefined,
+      deviceUtilPct: devUtilM ? Number(devUtilM[1]) : 0,
+      rendererUtilPct: renUtilM ? Number(renUtilM[1]) : 0,
+      tilerUtilPct: tilUtilM ? Number(tilUtilM[1]) : 0,
+      inUseBytes: inUseM ? Number(inUseM[1]) : 0,
+      allocBytes: allocM ? Number(allocM[1]) : 0
+    }
+  }
+
+  // Parse uptime (kern.boottime sec or uptime seconds)
+  let uptimeSec: number | undefined
+  const bootSecM = (sec.UPTIME || '').match(/sec\s*=\s*(\d+)/)
+  if (bootSecM) {
+    const bootSec = Number(bootSecM[1])
+    const nowSec = Math.floor(meta.collectedAt / 1000)
+    if (bootSec > 0 && nowSec > bootSec) uptimeSec = nowSec - bootSec
+  }
+
+  const disks = parseDfLines(sec.DISK || '', true)
+  const topMemProcesses = parsePsLines(sec.PS_MEM || '', 5)
+  const topCpuProcesses = parsePsLines(sec.PS_CPU || '', 5)
+
+  const autoLabel = friendlyMacModel(hwModel, cpuBrand, hostname)
+  const label = meta.labelOverride?.trim() || autoLabel
+
+  const host: HostSnapshot = {
+    id: meta.id,
+    label,
+    isLocal: meta.isLocal,
+    platform: 'macos',
+    online: true,
+    connectedVia: meta.connectedVia,
+    attemptedTargets: meta.attemptedTargets,
+    collectedAt: meta.collectedAt,
+    durationMs: meta.durationMs,
+    hostname,
+    hardwareModel: hwModel,
+    uptimeSec,
+    cpu,
+    memory,
+    appleGpu,
+    disks,
+    topCpuProcesses,
+    topMemProcesses,
+    alerts: []
+  }
+
+  host.alerts = evaluateHostAlerts(host)
+  return host
+}
+
+function parseProcStatLine(line: string): number[] | null {
+  const m = line.trim().match(/^cpu\s+(.+)$/)
+  if (!m) return null
+  const vals = m[1]
+    .trim()
+    .split(/\s+/)
+    .map((n) => Number(n))
+  if (vals.length < 4 || vals.some((n) => !Number.isFinite(n))) return null
+  return vals
+}
+
+export function parseLinuxProbeOutput(
+  raw: string,
+  meta: {
+    id: string
+    label: string
+    isLocal: boolean
+    connectedVia?: string
+    attemptedTargets?: string[]
+    collectedAt: number
+    durationMs: number
+  }
+): HostSnapshot {
+  const sec = splitSections(raw)
+  const hostname = (sec.HOST || '').trim().split('\n')[0]?.trim() || meta.label
+
+  // CPU info
+  const cpuInfoLines = (sec.CPU_INFO || '').split('\n').map((l) => l.trim()).filter(Boolean)
+  const cores = Math.max(1, Number(cpuInfoLines[0]) || 1)
+  const modelRaw = cpuInfoLines.slice(1).join(' ').replace(/^Model name:\s*/i, '').trim()
+  const model = modelRaw || `${cores}-core CPU`
+
+  // CPU usage from dual /proc/stat samples
+  const statSamples = (sec.CPU_STAT || '')
+    .split('\n')
+    .map(parseProcStatLine)
+    .filter((v): v is number[] => v !== null)
+
+  let usagePct = 0
+  let userPct = 0
+  let sysPct = 0
+  let iowaitPct = 0
+  let idlePct = 100
+  if (statSamples.length >= 2) {
+    const a = statSamples[0]
+    const b = statSamples[statSamples.length - 1]
+    const totalA = a.reduce((s, n) => s + n, 0)
+    const totalB = b.reduce((s, n) => s + n, 0)
+    const dTotal = totalB - totalA
+    if (dTotal > 0) {
+      const dUser = (b[0] - a[0]) + ((b[1] || 0) - (a[1] || 0))
+      const dSys = (b[2] - a[2]) + ((b[5] || 0) - (a[5] || 0)) + ((b[6] || 0) - (a[6] || 0))
+      const dIdle = b[3] - a[3]
+      const dIowait = (b[4] || 0) - (a[4] || 0)
+      userPct = round1(Math.max(0, (dUser / dTotal) * 100))
+      sysPct = round1(Math.max(0, (dSys / dTotal) * 100))
+      iowaitPct = round1(Math.max(0, (dIowait / dTotal) * 100))
+      idlePct = round1(Math.max(0, Math.min(100, ((dIdle + dIowait) / dTotal) * 100)))
+      usagePct = round1(Math.max(0, Math.min(100, 100 - idlePct)))
+    }
+  }
+
+  const loadAvg = parseLoadAvg(sec.LOAD || '')
+  const cpu: CpuMetrics = {
+    usagePct,
+    userPct,
+    sysPct,
+    iowaitPct,
+    idlePct,
+    cores,
+    model,
+    loadAvg
+  }
+
+  // Uptime
+  const uptimeM = (sec.UPTIME || '').trim().match(/^([0-9]+(?:\.[0-9]+)?)/)
+  const uptimeSec = uptimeM ? Math.floor(Number(uptimeM[1])) : undefined
+
+  // Memory from `free -b`
+  let memory: MemoryMetrics | undefined
+  let memTotal = 0
+  let memUsed = 0
+  let memFree = 0
+  let memBuffCache = 0
+  let memAvail = 0
+  let swapTotal = 0
+  let swapUsed = 0
+  for (const line of (sec.MEM || '').split('\n')) {
+    const trimmed = line.trim()
+    if (/^Mem:/i.test(trimmed)) {
+      const p = trimmed.split(/\s+/)
+      memTotal = Number(p[1]) || 0
+      memUsed = Number(p[2]) || 0
+      memFree = Number(p[3]) || 0
+      memBuffCache = Number(p[5]) || 0
+      memAvail = Number(p[6]) || memFree
+    } else if (/^Swap:/i.test(trimmed)) {
+      const p = trimmed.split(/\s+/)
+      swapTotal = Number(p[1]) || 0
+      swapUsed = Number(p[2]) || 0
+    }
+  }
+  if (memTotal > 0) {
+    memory = {
+      totalBytes: memTotal,
+      usedBytes: memUsed,
+      usedPct: round1((memUsed / memTotal) * 100),
+      freeBytes: memFree,
+      availableBytes: memAvail,
+      availablePct: round1((memAvail / memTotal) * 100),
+      buffCacheBytes: memBuffCache,
+      swapTotalBytes: swapTotal,
+      swapUsedBytes: swapUsed,
+      swapUsedPct: swapTotal > 0 ? round1((swapUsed / swapTotal) * 100) : 0
+    }
+  }
+
+  // Disks (keep `/` and data mounts, filter noise like `/boot` if redundant)
+  const allDisks = parseDfLines(sec.DISK || '', false)
+  const disks = allDisks.filter((d) => d.mount !== '/boot' && d.mount !== '/boot/efi')
+
+  // PID -> user & args map for GPU compute apps
+  const pidMap = new Map<number, { user: string; args: string }>()
+  for (const rawLine of (sec.GPU_PID_INFO || '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const m = line.match(/^(\d+)\s+(\S+)\s+(.+)$/)
+    if (!m) continue
+    pidMap.set(Number(m[1]), { user: m[2], args: m[3].trim() })
+  }
+
+  // GPU compute processes indexed by gpu_uuid
+  const procsByUuid = new Map<string, GpuProcessInfo[]>()
+  for (const rawLine of (sec.GPU_PROCS || '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line || /no running/i.test(line)) continue
+    const cols = line.split(',').map((c) => c.trim())
+    if (cols.length < 4) continue
+    const uuid = cols[0]
+    const pid = Number(cols[1])
+    const rawProcName = cols[2]
+    const usedMiB = Number(cols[3]) || 0
+    if (!uuid || !Number.isFinite(pid)) continue
+    const pidInfo = pidMap.get(pid)
+    const proc: GpuProcessInfo = {
+      pid,
+      user: pidInfo?.user || 'unknown',
+      name: extractShortProcessName(rawProcName, pidInfo?.args),
+      command: pidInfo?.args || rawProcName,
+      usedMiB
+    }
+    const list = procsByUuid.get(uuid) || []
+    list.push(proc)
+    procsByUuid.set(uuid, list)
+  }
+
+  // NVIDIA GPUs: index, uuid, name, util.gpu, util.mem, mem.used, mem.total, temp, power.draw, power.limit
+  const nvidiaGpus: NvidiaGpuMetrics[] = []
+  for (const rawLine of (sec.GPU || '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const cols = line.split(',').map((c) => c.trim())
+    if (cols.length < 10) continue
+    const index = Number(cols[0])
+    if (!Number.isFinite(index)) continue
+    const uuid = cols[1]
+    const name = cols[2]
+    const utilPct = Number(cols[3]) || 0
+    const memUtilPct = Number(cols[4]) || 0
+    const usedMiB = Number(cols[5]) || 0
+    const totalMiB = Math.max(1, Number(cols[6]) || 1)
+    const tempC = Number(cols[7]) || 0
+    const powerW = Number(cols[8]) || 0
+    const powerLimitW = Number(cols[9]) || 0
+    const memPct = round1((usedMiB / totalMiB) * 100)
+    const { state, label } = classifyNvidiaGpu(utilPct, usedMiB)
+    const processes = (procsByUuid.get(uuid) || []).sort((a, b) => b.usedMiB - a.usedMiB)
+
+    nvidiaGpus.push({
+      index,
+      uuid,
+      name,
+      utilPct,
+      memUtilPct,
+      usedMiB,
+      totalMiB,
+      memPct,
+      tempC,
+      powerW: round1(powerW),
+      powerLimitW: round1(powerLimitW),
+      state,
+      stateLabel: label,
+      processes,
+      processSummary: summarizeGpuProcesses(processes)
+    })
+  }
+  nvidiaGpus.sort((a, b) => a.index - b.index)
+
+  const topCpuProcesses = parsePsLines(sec.PS_CPU || '', 5)
+  const topMemProcesses = parsePsLines(sec.PS_MEM || '', 5)
+
+  const host: HostSnapshot = {
+    id: meta.id,
+    label: meta.label,
+    isLocal: meta.isLocal,
+    platform: 'linux',
+    online: true,
+    connectedVia: meta.connectedVia,
+    attemptedTargets: meta.attemptedTargets,
+    collectedAt: meta.collectedAt,
+    durationMs: meta.durationMs,
+    hostname,
+    uptimeSec,
+    cpu,
+    memory,
+    nvidiaGpus: nvidiaGpus.length > 0 ? nvidiaGpus : undefined,
+    disks,
+    topCpuProcesses,
+    topMemProcesses,
+    alerts: []
+  }
+
+  host.alerts = evaluateHostAlerts(host)
+  return host
+}
+
+export function evaluateHostAlerts(host: HostSnapshot): HostAlert[] {
+  const alerts: HostAlert[] = []
+
+  if (!host.online) {
+    alerts.push({
+      hostId: host.id,
+      hostLabel: host.label,
+      severity: 'danger',
+      title: `${host.label} 离线`,
+      detail: host.error || 'SSH 探测超时或主机不可达'
+    })
+    return alerts
+  }
+
+  // High Load Avg check
+  if (host.cpu) {
+    const [l1, l5, l15] = host.cpu.loadAvg
+    if (host.platform === 'linux' && (l1 >= Math.max(host.cpu.cores * 2.5, 32) || l1 >= 150)) {
+      const hint = host.cpu.usagePct < 60 ? '（CPU 占用不高，疑有大量 IO/D-state 进程排队）' : ''
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: 'danger',
+        title: `${host.label} Load Avg 极高`,
+        detail: `${l1.toFixed(0)} / ${l5.toFixed(0)} / ${l15.toFixed(0)} · CPU ${host.cpu.usagePct}%${hint}`
+      })
+    } else if (host.platform === 'macos' && l1 >= Math.max(host.cpu.cores * 3, 24)) {
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: 'warn',
+        title: `${host.label} Load 偏高`,
+        detail: `${l1.toFixed(2)} / ${l5.toFixed(2)} / ${l15.toFixed(2)}（${host.cpu.cores} 核）`
+      })
+    }
+  }
+
+  // Memory pressure / tight memory check
+  if (host.memory) {
+    const m = host.memory
+    if (host.platform === 'macos') {
+      const lowFree = m.pressureFreePct !== undefined && m.pressureFreePct <= 40
+      const highSwap = m.swapTotalBytes > 0 && m.swapUsedPct >= 70
+      const highUsed = m.usedPct >= 90
+      if (lowFree || highSwap || highUsed) {
+        const sev =
+          (m.pressureFreePct !== undefined && m.pressureFreePct <= 18) || m.swapUsedPct >= 92
+            ? 'danger'
+            : 'warn'
+        const parts: string[] = [`${formatGiB(m.usedBytes)} / ${formatGiB(m.totalBytes)}`]
+        if (m.pressureFreePct !== undefined) parts.push(`压力可用 ${m.pressureFreePct}%`)
+        if (m.swapTotalBytes > 0) parts.push(`Swap ${formatGiB(m.swapUsedBytes)}/${formatGiB(m.swapTotalBytes)}`)
+        alerts.push({
+          hostId: host.id,
+          hostLabel: host.label,
+          severity: sev,
+          title: `${host.label} 内存偏紧`,
+          detail: parts.join(' · ')
+        })
+      }
+    } else if (m.availablePct !== undefined && m.availablePct <= 15) {
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: m.availablePct <= 8 ? 'danger' : 'warn',
+        title: `${host.label} 内存紧张`,
+        detail: `可用 ${formatGiB(m.availableBytes || 0)} (${m.availablePct}%)`
+      })
+    }
+  }
+
+  // Disk fullness check
+  for (const d of host.disks) {
+    if (d.mount === '/' && d.usedPct >= 85) {
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: d.usedPct >= 90 ? 'danger' : 'warn',
+        title: `${host.label} 根分区 / 偏满`,
+        detail: `已用 ${d.usedPct}%（余 ${formatGiB(d.availBytes)}）`
+      })
+    } else if (d.mount.startsWith('/mnt/') && d.usedPct >= 90) {
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: d.usedPct >= 95 ? 'danger' : 'warn',
+        title: `${host.label} ${d.mount} 空间紧张`,
+        detail: `已用 ${d.usedPct}%（余 ${formatGiB(d.availBytes)}）`
+      })
+    }
+  }
+
+  // GPU high temperature check
+  if (host.nvidiaGpus && host.nvidiaGpus.length > 0) {
+    const hotGpus = host.nvidiaGpus.filter((g) => g.tempC >= 82)
+    if (hotGpus.length > 0) {
+      const maxTemp = Math.max(...hotGpus.map((g) => g.tempC))
+      alerts.push({
+        hostId: host.id,
+        hostLabel: host.label,
+        severity: maxTemp >= 88 ? 'danger' : 'warn',
+        title: `${host.label} GPU 温度偏高`,
+        detail: hotGpus.map((g) => `GPU ${g.index}: ${g.tempC}°C`).join(', ')
+      })
+    }
+  }
+
+  return alerts
+}
+
+function shortHostTag(host: HostSnapshot): string {
+  if (host.isLocal) {
+    if (/mac\s*mini/i.test(host.label)) return 'Mac'
+    if (/macbook/i.test(host.label)) return 'MBP'
+    return host.label.split(/[\s(]+/)[0] || 'Local'
+  }
+  return host.label.split(/[\s(]+/)[0] || host.id
+}
+
+export function buildStatusBarSummary(
+  snapshot: BoardSnapshot,
+  showStatusBar: boolean
+): StatusBarSummary {
+  if (!showStatusBar) {
+    return {
+      text: '',
+      tone: 'neutral',
+      tooltip: 'Host Resource Board (hidden in settings)',
+      visible: false
+    }
+  }
+
+  const parts: string[] = []
+  const tooltipLines: string[] = []
+
+  for (const host of snapshot.hosts) {
+    const tag = shortHostTag(host)
+    if (!host.online) {
+      parts.push(`${tag} 离线`)
+      tooltipLines.push(`${host.label}: 离线 (${host.error || '不可达'})`)
+      continue
+    }
+
+    if (host.nvidiaGpus && host.nvidiaGpus.length > 0) {
+      const total = host.nvidiaGpus.length
+      const active = host.nvidiaGpus.filter((g) => g.state !== 'free').length
+      const hot = host.nvidiaGpus.filter((g) => g.state === 'hot').length
+      parts.push(`${tag} ${active}/${total} GPU`)
+      const cpuStr = host.cpu ? `CPU ${host.cpu.usagePct.toFixed(0)}%` : ''
+      const memStr = host.memory ? `RAM ${host.memory.usedPct.toFixed(0)}%` : ''
+      tooltipLines.push(`${host.label}: ${cpuStr} · ${memStr} · ${active}/${total} GPU 占用 (${hot} 满载)`)
+    } else {
+      const cpuPct = host.cpu ? `${Math.round(host.cpu.usagePct)}%` : '--'
+      parts.push(`${tag} ${cpuPct}`)
+      const memStr = host.memory
+        ? `RAM ${formatGiB(host.memory.usedBytes)}/${formatGiB(host.memory.totalBytes)}`
+        : ''
+      const gpuStr = host.appleGpu ? ` · GPU ${host.appleGpu.deviceUtilPct}%` : ''
+      tooltipLines.push(`${host.label}: CPU ${cpuPct} · ${memStr}${gpuStr}`)
+    }
+  }
+
+  const hasDanger = snapshot.alerts.some((a) => a.severity === 'danger')
+  const hasWarn = snapshot.alerts.some((a) => a.severity === 'warn')
+  const tone = hasDanger ? 'danger' : hasWarn ? 'warning' : 'neutral'
+
+  if (snapshot.alerts.length > 0) {
+    tooltipLines.push('---')
+    for (const alert of snapshot.alerts.slice(0, 4)) {
+      tooltipLines.push(`• ${alert.title}: ${alert.detail}`)
+    }
+  }
+
+  const alertPrefix = hasDanger ? '⚠ ' : ''
+  const rawTooltip = tooltipLines.join('\n') || 'Host Resource Board'
+  const tooltip = rawTooltip.length > 250 ? `${rawTooltip.slice(0, 247)}...` : rawTooltip
+  const rawText = `${alertPrefix}${parts.join(' · ') || 'Host Resources'}`
+  const text = rawText.length > 60 ? `${rawText.slice(0, 57)}...` : rawText
+  return {
+    text,
+    tone,
+    tooltip,
+    visible: true
+  }
+}

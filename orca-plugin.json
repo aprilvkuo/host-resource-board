@@ -1,0 +1,102 @@
+{
+  "manifestVersion": 2,
+  "id": "host-resource-board",
+  "name": "Host Resource Board",
+  "version": "0.1.0",
+  "description": "Live multi-host CPU, memory, swap, disk, process, and GPU (Apple Silicon & NVIDIA) resource monitor sidebar panel and status bar for local and SSH hosts.",
+  "author": {
+    "name": "aprilvkuo",
+    "url": "https://github.com/aprilvkuo"
+  },
+  "repository": "https://github.com/aprilvkuo/host-resource-board",
+  "homepage": "https://github.com/aprilvkuo/host-resource-board",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "Host Resources",
+        "icon": "activity",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "Hosts…",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Host Resource Board: click to open sidebar monitor",
+        "command": "host-resource-board.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "host-resource-board.open",
+        "title": "Host Resource Board: Open Panel",
+        "when": "global"
+      },
+      {
+        "id": "host-resource-board.refresh",
+        "title": "Host Resource Board: Refresh All Hosts",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "remoteHosts",
+        "title": "Remote SSH hosts",
+        "description": "Comma-separated SSH hosts to monitor. Supports primary|fallback syntax (e.g. gpu3_ali|gpu3, gpu52, gpu224, mac-mini). Leave empty for local host only.",
+        "type": "string",
+        "default": "gpu3_ali|gpu3",
+        "placeholder": "gpu3_ali|gpu3, gpu52, gpu224"
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "Automatic polling interval in seconds for status bar updates and open sidebar panels.",
+        "type": "number",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "sshTimeoutSec",
+        "title": "SSH timeout (seconds)",
+        "description": "Per-host SSH connection and probe timeout in seconds.",
+        "type": "number",
+        "default": 6,
+        "minimum": 2,
+        "maximum": 30
+      },
+      {
+        "key": "localHostLabel",
+        "title": "Local host label",
+        "description": "Optional custom display label for this machine. Leave empty to auto-detect model (e.g. Mac mini M4 or MacBook Pro).",
+        "type": "string",
+        "default": "",
+        "placeholder": "Auto (e.g. Mac mini M4)"
+      },
+      {
+        "key": "showStatusBar",
+        "title": "Show status bar summary",
+        "description": "Display a compact live resource summary in Orca's bottom status bar.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+}
