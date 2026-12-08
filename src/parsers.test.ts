@@ -9,16 +9,21 @@ import {
   friendlyMacModel,
   GpuHistoryTracker,
   isLinuxLocalDiskSource,
+  isValidSshTarget,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
   parseRemoteHostSpecs
 } from './parsers'
 import {
+  buildSshProbeArgs,
+  defaultExecRunner,
   LINUX_DF_FALLBACK_EXCLUDE_ARGS,
   LINUX_DISK_PROBE_SCRIPT,
   LINUX_LOCAL_MOUNTS_AWK,
   LINUX_PROBE_SCRIPT,
-  probeRemoteHost
+  mapWithConcurrency,
+  probeRemoteHost,
+  REMOTE_DISPATCH_SCRIPT
 } from './probes'
 
 const execFileAsync = promisify(execFile)
@@ -534,14 +539,16 @@ test('parseLinuxProbeOutput parses /proc/stat CPU, RAM, disks, 5-tier NVIDIA GPU
   assert.ok(host.alerts.some((a) => a.title.includes('GPU 温度偏高')))
 })
 
-test('probeRemoteHost falls back from primary to secondary SSH target', async () => {
+test('probeRemoteHost falls back from primary to secondary SSH target using stdin', async () => {
   const calls: string[] = []
   const spec = { id: 'remote:gpu3', label: 'gpu3', candidates: ['gpu3_ali', 'gpu3'] }
   const snap = await probeRemoteHost(
     spec,
     5,
-    async (_bin, args) => {
-      const target = args[args.length - 2]
+    async (_bin, args, opts) => {
+      assert.equal(opts.input, REMOTE_DISPATCH_SCRIPT)
+      assert.deepEqual(args.slice(-2), ['sh', '-s'])
+      const target = args[args.length - 3]
       calls.push(target)
       if (target === 'gpu3_ali') {
         throw Object.assign(new Error('connect failed'), { stderr: 'ssh: connect to host gpu3_ali timed out' })
@@ -764,4 +771,306 @@ overlay                             918663076  192875532  679048296      23% /va
       { mount: '/mnt/my data', filesystem: '/dev/nvme3n1' }
     ]
   )
+})
+
+const SAMPLE_GPU52_OUTPUT = `===OS===
+Linux
+===HOST===
+ucloud-wlcb-gpu-052
+===CPU_INFO===
+224
+Model name:                           Intel(R) Xeon(R) Platinum 8480C
+===CPU_STAT===
+cpu  2374305357 790460610 1098288938 32421956065 129975498 0 11435282 0 0 0
+cpu  2374305704 790460610 1098288982 32421962390 129975545 0 11435285 0 0 0
+===LOAD===
+1879.90 1885.28 1892.92 13/17260 3015273
+===UPTIME===
+1647501.03 324219624.65
+===MEM===
+               total        used        free      shared  buff/cache   available
+Mem:     2164149510144 64339820544 81437188096   475947008 2018372501504 2088015073280
+Swap:     8589930496   600309760  7989620736
+===DISK===
+Filesystem                        1024-blocks       Used  Available Capacity Mounted on
+/dev/mapper/ubuntu--vg-ubuntu--lv   918695844  716973232  154981724      83% /
+/dev/sda2                             1992552     242324    1628988      13% /boot
+/dev/nvme0n1                       7499379032 7316441384  182937648      98% /mnt/disk0
+/dev/nvme2n1                       7441184984  927844988 6138250316      14% /mnt/disk4
+ceph-fuse                         75497472000 55038189568 20459282432    73% /mnt/ceph_data
+JuiceFS:ucloud-wlcb-juicefs       99999999999 11111111111 88888888888    12% /mnt/data
+172.28.4.16:/mnt/disk1             7442102488 6022242036 1044770772      86% /mnt/disk1
+===GPU===
+0, GPU-27779b79, NVIDIA H100, 95, 37, 72741, 81559, 35, 220.13, 700.00
+1, GPU-8c49c65e, NVIDIA H100, 92, 36, 72291, 81559, 38, 225.50, 700.00
+2, GPU-8313dbe6, NVIDIA H100, 0, 0, 0, 81559, 30, 105.40, 700.00
+3, GPU-c97f0a7d, NVIDIA H100, 100, 73, 58837, 81559, 50, 415.67, 700.00
+4, GPU-b71431b5, NVIDIA H100, 88, 32, 72747, 81559, 40, 241.03, 700.00
+5, GPU-62234c35, NVIDIA H100, 46, 18, 80107, 81559, 33, 208.20, 700.00
+===GPU_PROCS===
+GPU-27779b79, 2916066, VLLM::EngineCore, 72732
+GPU-8c49c65e, 2916387, VLLM::EngineCore, 72282
+GPU-c97f0a7d, 2528505, python3, 60816
+GPU-b71431b5, 1288109, VLLM::EngineCore, 72738
+GPU-62234c35, 2531421, python3, 80098
+===GPU_PID_INFO===
+1288109 zhangzhendong VLLM::EngineCore
+2528505 zhangzhendong python3 -u -m experiments.decision_slice.supplement --model TML
+2531421 zhangzhendong python3 -u -m experiments.decision_slice.supplement --model TML
+2916066 zhangzhendong VLLM::EngineCore
+2916387 zhangzhendong VLLM::EngineCore
+===PS_CPU===
+2531421 zhangzhendong 146.0 0.1 2163296 python3
+===PS_MEM===
+2916066 zhangzhendong 105.0 0.1 2795180 VLLM::EngineCore
+`
+
+test('parseRemoteHostSpecs supports jump>target, primary|fallback>target, and rejects injection attempts', () => {
+  const specs = parseRemoteHostSpecs(
+    [
+      'gpu3=gpu3_ali|gpu3',
+      'gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52',
+      'gpu224=gpu3_ali>guohongjie@172.27.128.224|gpu3>guohongjie@172.27.128.224',
+      'gpu3_ali>guohongjie@gpu99',
+      'evil1=-oProxyCommand=id',
+      'evil2=gpu3_ali>-oProxyCommand=id',
+      'evil3=gpu3_ali>guohongjie@172.28.4.52&&id',
+      'evil4=gpu3_ali>a>b',
+      'evil5=gpu3_ali>$(whoami)@172.28.4.52',
+      'evil6=bad`id`>guohongjie@172.28.4.52'
+    ].join(', ')
+  )
+
+  assert.equal(specs.length, 4)
+  assert.equal(specs[0].label, 'gpu3')
+  assert.deepEqual(specs[0].routes, [
+    { target: 'gpu3_ali', display: 'gpu3_ali' },
+    { target: 'gpu3', display: 'gpu3' }
+  ])
+
+  assert.equal(specs[1].label, 'gpu52')
+  assert.deepEqual(specs[1].candidates, [
+    'gpu3_ali>guohongjie@172.28.4.52',
+    'gpu3>guohongjie@172.28.4.52'
+  ])
+  assert.deepEqual(specs[1].routes, [
+    { jumpHost: 'gpu3_ali', target: 'guohongjie@172.28.4.52', display: 'gpu3_ali → 172.28.4.52' },
+    { jumpHost: 'gpu3', target: 'guohongjie@172.28.4.52', display: 'gpu3 → 172.28.4.52' }
+  ])
+
+  assert.equal(specs[2].label, 'gpu224')
+  assert.equal(specs[2].routes?.length, 2)
+  assert.equal(specs[2].routes?.[0].display, 'gpu3_ali → 172.27.128.224')
+  assert.equal(specs[2].routes?.[1].display, 'gpu3 → 172.27.128.224')
+
+  assert.equal(specs[3].label, 'gpu99')
+  assert.equal(specs[3].routes?.[0].display, 'gpu3_ali → gpu99')
+
+  // Direct validator checks
+  assert.equal(isValidSshTarget('guohongjie@172.28.4.52'), true)
+  assert.equal(isValidSshTarget('-oProxyCommand=sh'), false)
+  assert.equal(isValidSshTarget('user@-host'), false)
+  assert.equal(isValidSshTarget('a@b@c'), false)
+  assert.equal(isValidSshTarget('host;id'), false)
+})
+
+test('probeRemoteHost supports jump-host SSH fallback with stdin piping and clear connectedVia', async () => {
+  const invokedArgs: string[][] = []
+  const [gpu52Spec] = parseRemoteHostSpecs('gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52')
+  const snap = await probeRemoteHost(
+    gpu52Spec,
+    6,
+    async (bin, args, opts) => {
+      assert.equal(bin, 'ssh')
+      assert.equal(opts.input, REMOTE_DISPATCH_SCRIPT)
+      invokedArgs.push(args)
+      if (args.includes('gpu3_ali')) {
+        throw Object.assign(new Error('jump timeout'), { stderr: 'ssh: connect to host gpu3_ali timed out' })
+      }
+      return { stdout: SAMPLE_GPU52_OUTPUT, stderr: '' }
+    },
+    () => 1796100000000
+  )
+
+  assert.equal(invokedArgs.length, 2)
+  assert.ok(invokedArgs[0].includes('gpu3_ali'))
+  assert.ok(invokedArgs[0].includes('guohongjie@172.28.4.52'))
+  assert.deepEqual(invokedArgs[0].slice(-2), ['sh', '-s'])
+  assert.ok(invokedArgs[1].includes('gpu3'))
+  assert.equal(snap.online, true)
+  assert.equal(snap.label, 'gpu52')
+  assert.equal(snap.connectedVia, 'gpu3 → 172.28.4.52')
+  assert.deepEqual(snap.attemptedTargets, ['gpu3_ali → 172.28.4.52', 'gpu3 → 172.28.4.52'])
+
+  // buildSshProbeArgs rejects unsafe targets even if invoked programmatically
+  assert.throws(() =>
+    buildSshProbeArgs({ jumpHost: 'gpu3_ali', target: 'host;rm -rf /', display: 'bad' }, 6)
+  )
+  assert.throws(() =>
+    buildSshProbeArgs({ target: '-oProxyCommand=evil', display: 'bad' }, 6)
+  )
+})
+
+test('parseLinuxProbeOutput accurately parses real gpu52 (6x H100) sample with FUSE-safe df and 5-tier GPU states', () => {
+  const host = parseLinuxProbeOutput(SAMPLE_GPU52_OUTPUT, {
+    id: 'remote:gpu52',
+    label: 'gpu52',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.28.4.52',
+    attemptedTargets: ['gpu3_ali → 172.28.4.52'],
+    collectedAt: 1796100000000,
+    durationMs: 780
+  })
+
+  assert.equal(host.online, true)
+  assert.equal(host.hostname, 'ucloud-wlcb-gpu-052')
+  assert.equal(host.cpu?.cores, 224)
+  assert.equal(host.connectedVia, 'gpu3_ali → 172.28.4.52')
+
+  // FUSE / JuiceFS / NFS / /boot all excluded; only local block mounts kept
+  assert.deepEqual(
+    host.disks.map((d) => d.mount),
+    ['/', '/mnt/disk0', '/mnt/disk4']
+  )
+  assert.ok(host.alerts.some((a) => a.title.includes('/mnt/disk0 空间紧张') && a.severity === 'danger'))
+  assert.ok(host.alerts.some((a) => a.title.includes('Load Avg 极高') && a.severity === 'danger'))
+
+  assert.equal(host.nvidiaGpus?.length, 6)
+  const gpus = host.nvidiaGpus!
+  assert.equal(gpus[0].state, 'saturated')
+  assert.equal(gpus[1].state, 'saturated')
+  assert.equal(gpus[2].state, 'idle')
+  assert.equal(gpus[3].state, 'high_load')
+  assert.equal(gpus[4].state, 'saturated')
+  assert.equal(gpus[5].state, 'saturated')
+
+  const counts = countNvidiaGpuStates(gpus)
+  assert.equal(counts.total, 6)
+  assert.equal(counts.idle, 1)
+  assert.equal(counts.highLoad, 1)
+  assert.equal(counts.saturated, 4)
+  assert.equal(counts.schedulable, 1)
+  assert.equal(formatGpuDistribution(counts), '1空闲 · 1高负载 · 4饱和')
+})
+
+test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 4+ host clusters concisely without overflow', () => {
+  const mac = parseMacProbeOutput(SAMPLE_MAC_OUTPUT, {
+    id: 'local',
+    isLocal: true,
+    collectedAt: 1796100000000,
+    durationMs: 400
+  })
+  const gpu3 = parseLinuxProbeOutput(SAMPLE_LINUX_OUTPUT, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali',
+    collectedAt: 1796100000000,
+    durationMs: 500
+  })
+  const gpu52 = parseLinuxProbeOutput(SAMPLE_GPU52_OUTPUT, {
+    id: 'remote:gpu52',
+    label: 'gpu52',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.28.4.52',
+    collectedAt: 1796100000000,
+    durationMs: 700
+  })
+
+  const board3: BoardSnapshot = {
+    collectedAt: 1796100000000,
+    refreshIntervalSec: 15,
+    hosts: [mac, gpu3, gpu52],
+    alerts: [...mac.alerts, ...gpu3.alerts, ...gpu52.alerts]
+  }
+  const s3 = buildStatusBarSummary(board3, true)
+  assert.equal(s3.visible, true)
+  assert.equal(s3.tone, 'danger')
+  assert.ok(s3.text.includes('Mac 13%'))
+  assert.ok(s3.text.includes('gpu3 1空+1共/4'))
+  assert.ok(s3.text.includes('gpu52 1空/6'))
+  assert.ok(s3.text.length <= 60)
+  assert.ok(s3.tooltip.includes('Mac mini (M4):'))
+  assert.ok(s3.tooltip.includes('gpu3:'))
+  assert.ok(s3.tooltip.includes('gpu52:'))
+
+  // 5-host / 4-GPU-node cluster triggers cluster overview status bar format (e.g. `4机GPU X空+Y共享/N`)
+  const gpu16: HostSnapshot = { ...gpu3, id: 'remote:gpu16', label: 'gpu16' }
+  const gpu224: HostSnapshot = { ...gpu52, id: 'remote:gpu224', label: 'gpu224' }
+  const board5: BoardSnapshot = {
+    collectedAt: 1796100000000,
+    refreshIntervalSec: 15,
+    hosts: [mac, gpu3, gpu52, gpu16, gpu224],
+    alerts: []
+  }
+  const s5 = buildStatusBarSummary(board5, true)
+  assert.ok(s5.text.length <= 60)
+  assert.ok(s5.tooltip.length <= 256)
+  assert.ok(s5.text.includes('Mac 13%'))
+  assert.ok(s5.text.includes('4机GPU 4空+2共享/20'))
+  assert.ok(s5.tooltip.includes('Mac:'))
+  assert.ok(s5.tooltip.includes('gpu3:'))
+  assert.ok(s5.tooltip.includes('gpu52:'))
+  assert.ok(s5.tooltip.includes('gpu16:'))
+  assert.ok(s5.tooltip.includes('gpu224:'))
+})
+
+test('parseLinuxProbeOutput parses Chinese-locale free output (gpu224 fallback) and mapWithConcurrency caps parallelism', async () => {
+  const zhMemSample = SAMPLE_GPU52_OUTPUT.replace(
+    'Mem:     2164149510144 64339820544 81437188096   475947008 2018372501504 2088015073280',
+    '内存：    270328168448 64790716416 53838577664  2326302720 151698874368 201317691392'
+  ).replace(
+    'Swap:     8589930496   600309760  7989620736',
+    '交换：    65334669312    10022912 65324646400'
+  )
+  const host = parseLinuxProbeOutput(zhMemSample, {
+    id: 'remote:gpu224',
+    label: 'gpu224',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.27.128.224',
+    collectedAt: 1796100000000,
+    durationMs: 400
+  })
+  assert.ok(host.memory !== undefined)
+  assert.equal(host.memory?.totalBytes, 270328168448)
+  assert.equal(host.memory?.swapTotalBytes, 65334669312)
+  assert.ok(REMOTE_DISPATCH_SCRIPT.includes('export LC_ALL=C LANG=C'))
+
+  let active = 0
+  let maxActive = 0
+  const out = await mapWithConcurrency([1, 2, 3, 4, 5, 6], 4, async (n) => {
+    active++
+    maxActive = Math.max(maxActive, active)
+    await new Promise((r) => setTimeout(r, 15))
+    active--
+    return n * 10
+  })
+  assert.deepEqual(out, [10, 20, 30, 40, 50, 60])
+  assert.ok(maxActive <= 4, `expected concurrency <= 4, saw ${maxActive}`)
+})
+
+test('defaultExecRunner pipes stdin cleanly and kills child process group on timeout', async () => {
+  const okRes = await defaultExecRunner('/bin/sh', ['-s'], {
+    timeout: 3000,
+    maxBuffer: 1024 * 1024,
+    input: 'echo "STDIN_PIPE_OK"'
+  })
+  assert.equal(okRes.stdout.trim(), 'STDIN_PIPE_OK')
+
+  let timedOutErr: { code?: string; killed?: boolean } | null = null
+  const t0 = Date.now()
+  try {
+    await defaultExecRunner('/bin/sh', ['-s'], {
+      timeout: 250,
+      maxBuffer: 1024 * 1024,
+      input: 'sleep 10'
+    })
+  } catch (err) {
+    timedOutErr = err as { code?: string; killed?: boolean }
+  }
+  const elapsed = Date.now() - t0
+  assert.ok(timedOutErr !== null, 'expected timeout error')
+  assert.equal(timedOutErr?.code, 'ETIMEDOUT')
+  assert.equal(timedOutErr?.killed, true)
+  assert.ok(elapsed < 3000, `expected quick timeout kill, took ${elapsed}ms`)
 })

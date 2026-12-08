@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "host-resource-board",
   "name": "Host Resource Board",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Live multi-host CPU, memory, swap, disk, process, and GPU (Apple Silicon & NVIDIA) resource monitor sidebar panel and status bar for local and SSH hosts.",
   "author": {
     "name": "aprilvkuo",
@@ -59,10 +59,10 @@
       {
         "key": "remoteHosts",
         "title": "Remote SSH hosts",
-        "description": "Comma-separated SSH hosts to monitor. Supports primary|fallback syntax (e.g. gpu3_ali|gpu3, gpu52, gpu224, mac-mini). Leave empty for local host only.",
+        "description": "Comma-separated SSH hosts to monitor. Supports Label=primary|fallback and jump>target syntax (e.g. gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, Mac mini=mac-mini). Leave empty for local host only.",
         "type": "string",
-        "default": "gpu3_ali|gpu3",
-        "placeholder": "gpu3_ali|gpu3, gpu52, gpu224"
+        "default": "gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224",
+        "placeholder": "gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52"
       },
       {
         "key": "refreshIntervalSec",

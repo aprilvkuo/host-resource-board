@@ -17,6 +17,7 @@ import type {
   MemoryMetrics,
   NvidiaGpuMetrics,
   ProcessInfo,
+  RemoteHostRoute,
   RemoteHostSpec,
   StatusBarSummary
 } from './types'
@@ -30,7 +31,33 @@ export {
   GpuHistoryTracker
 }
 
-const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._:@-]+$/
+const SAFE_SSH_USER_RE = /^[A-Za-z0-9._-]{1,64}$/
+const SAFE_SSH_HOST_PART_RE = /^[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}$/
+
+export function isValidSshTarget(token: string): boolean {
+  if (!token || token.length > 160) return false
+  if (token.startsWith('-')) return false
+  const atParts = token.split('@')
+  if (atParts.length > 2) return false
+  if (atParts.length === 2) {
+    const [user, host] = atParts
+    if (!user || !host || user.startsWith('-')) return false
+    return SAFE_SSH_USER_RE.test(user) && SAFE_SSH_HOST_PART_RE.test(host)
+  }
+  return SAFE_SSH_HOST_PART_RE.test(token)
+}
+
+export function stripSshUser(target: string): string {
+  const idx = target.indexOf('@')
+  return idx >= 0 ? target.slice(idx + 1) : target
+}
+
+export function formatRouteDisplay(target: string, jumpHost?: string): string {
+  if (jumpHost) {
+    return `${jumpHost} → ${stripSshUser(target)}`
+  }
+  return target
+}
 
 const MAC_MODEL_MAP: Array<[RegExp, string]> = [
   [/^Mac16,(10|11)$/i, 'Mac mini'],
@@ -121,6 +148,109 @@ export function deriveRemoteLabel(candidates: string[]): string {
   return candidates[0].replace(/_(ali|frp|ts|tailscale|direct|backup)$/i, '') || candidates[0]
 }
 
+function parseHostRoutesExpression(hostPart: string): {
+  routes: RemoteHostRoute[]
+  candidates: string[]
+} {
+  const routes: RemoteHostRoute[] = []
+  const candidates: string[] = []
+  const seenKeys = new Set<string>()
+
+  const pushRoute = (target: string, jumpHost?: string) => {
+    if (!isValidSshTarget(target)) return
+    if (jumpHost !== undefined && !isValidSshTarget(jumpHost)) return
+    const key = jumpHost ? `${jumpHost}>${target}` : target
+    if (seenKeys.has(key)) return
+    seenKeys.add(key)
+    routes.push({
+      target,
+      ...(jumpHost ? { jumpHost } : {}),
+      display: formatRouteDisplay(target, jumpHost)
+    })
+    candidates.push(key)
+  }
+
+  const arrowCount = (hostPart.match(/>/g) || []).length
+  if (arrowCount === 0) {
+    for (const rawTarget of hostPart.split('|')) {
+      const target = rawTarget.trim()
+      if (target) pushRoute(target)
+    }
+    return { routes, candidates }
+  }
+
+  if (arrowCount === 1) {
+    const [jumpSide, targetSide] = hostPart.split('>')
+    const rawJumps = jumpSide
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const rawTargets = targetSide
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const validJumps = rawJumps.filter((j) => isValidSshTarget(j))
+    const validTargets = rawTargets.filter((t) => isValidSshTarget(t))
+    if (validJumps.length === 0 || validTargets.length === 0) {
+      return { routes: [], candidates: [] }
+    }
+    for (const jump of validJumps) {
+      for (const target of validTargets) {
+        pushRoute(target, jump)
+      }
+    }
+    return { routes, candidates }
+  }
+
+  // Multiple `>` characters: allow `jump1>target1|jump2>target2` while rejecting chained `a>b>c`
+  for (const seg of hostPart.split('|')) {
+    const trimmed = seg.trim()
+    if (!trimmed) continue
+    const parts = trimmed.split('>')
+    if (parts.length === 1) {
+      pushRoute(parts[0].trim())
+    } else if (parts.length === 2) {
+      const jump = parts[0].trim()
+      const target = parts[1].trim()
+      if (jump && target) pushRoute(target, jump)
+    }
+  }
+  return { routes, candidates }
+}
+
+export function resolveSpecRoutes(spec: RemoteHostSpec): RemoteHostRoute[] {
+  const routes: RemoteHostRoute[] = []
+  const seenKeys = new Set<string>()
+
+  const appendIfValid = (target: string, jumpHost?: string) => {
+    if (!isValidSshTarget(target)) return
+    if (jumpHost !== undefined && !isValidSshTarget(jumpHost)) return
+    const key = jumpHost ? `${jumpHost}>${target}` : target
+    if (seenKeys.has(key)) return
+    seenKeys.add(key)
+    routes.push({
+      target,
+      ...(jumpHost ? { jumpHost } : {}),
+      display: formatRouteDisplay(target, jumpHost)
+    })
+  }
+
+  if (Array.isArray(spec.routes) && spec.routes.length > 0) {
+    for (const r of spec.routes) {
+      appendIfValid(r.target.trim(), r.jumpHost?.trim() || undefined)
+    }
+    return routes
+  }
+
+  for (const cand of spec.candidates || []) {
+    const parsed = parseHostRoutesExpression(cand)
+    for (const r of parsed.routes) {
+      appendIfValid(r.target, r.jumpHost)
+    }
+  }
+  return routes
+}
+
 export function parseRemoteHostSpecs(raw: string): RemoteHostSpec[] {
   if (!raw || typeof raw !== 'string') return []
   const items = raw
@@ -140,14 +270,14 @@ export function parseRemoteHostSpecs(raw: string): RemoteHostSpec[] {
       hostPart = item.slice(eqIdx + 1).trim()
     }
 
-    const candidates = hostPart
-      .split('|')
-      .map((c) => c.trim())
-      .filter((c) => c.length > 0 && SAFE_SSH_HOST_RE.test(c))
+    const { routes, candidates } = parseHostRoutesExpression(hostPart)
+    if (routes.length === 0) continue
 
-    if (candidates.length === 0) continue
-
-    const label = explicitLabel || deriveRemoteLabel(candidates)
+    const hasJump = routes.some((r) => Boolean(r.jumpHost))
+    const labelTargets = hasJump
+      ? [...new Set(routes.map((r) => stripSshUser(r.target)))]
+      : candidates
+    const label = explicitLabel || deriveRemoteLabel(labelTargets)
     const baseId = `remote:${label.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`
     let id = baseId
     let suffix = 2
@@ -156,7 +286,7 @@ export function parseRemoteHostSpecs(raw: string): RemoteHostSpec[] {
     }
     seenIds.add(id)
 
-    result.push({ id, label, candidates })
+    result.push({ id, label, candidates, routes })
   }
 
   return result
@@ -604,14 +734,14 @@ export function parseLinuxProbeOutput(
   let swapUsed = 0
   for (const line of (sec.MEM || '').split('\n')) {
     const trimmed = line.trim()
-    if (/^Mem:/i.test(trimmed)) {
+    if (/^(?:Mem:|内存[：:])/i.test(trimmed)) {
       const p = trimmed.split(/\s+/)
       memTotal = Number(p[1]) || 0
       memUsed = Number(p[2]) || 0
       memFree = Number(p[3]) || 0
       memBuffCache = Number(p[5]) || 0
       memAvail = Number(p[6]) || memFree
-    } else if (/^Swap:/i.test(trimmed)) {
+    } else if (/^(?:Swap:|交换[：:])/i.test(trimmed)) {
       const p = trimmed.split(/\s+/)
       swapTotal = Number(p[1]) || 0
       swapUsed = Number(p[2]) || 0
@@ -874,6 +1004,48 @@ function shortHostTag(host: HostSnapshot): string {
   return host.label.split(/[\s(]+/)[0] || host.id
 }
 
+function formatStatusBarGpuTag(
+  tag: string,
+  counts: ReturnType<typeof countNvidiaGpuStates>,
+  mode: 'single' | 'multi' | 'compact'
+): string {
+  const { total, idle, shareable, inefficient, highLoad, saturated } = counts
+  if (mode === 'compact') {
+    if (idle > 0 && shareable > 0) return `${tag} ${idle}空${shareable}共/${total}`
+    if (idle > 0) return `${tag} ${idle}空/${total}`
+    if (shareable > 0) return `${tag} ${shareable}共/${total}`
+    if (inefficient > 0) return `${tag} ${inefficient}低/${total}`
+    if (saturated === total) return `${tag} ${total}饱`
+    return `${tag} 0可/${total}`
+  }
+
+  if (mode === 'multi') {
+    if (idle > 0 && shareable > 0) return `${tag} ${idle}空+${shareable}共/${total}`
+    if (idle > 0) return `${tag} ${idle}空/${total}`
+    if (shareable > 0) return `${tag} ${shareable}共/${total}`
+    if (inefficient > 0) return `${tag} ${inefficient}低效/${total}`
+    if (saturated === total) return `${tag} ${total}/${total}饱`
+    return `${tag} ${highLoad}高+${saturated}饱/${total}`
+  }
+
+  if (idle > 0 && shareable > 0) return `${tag} ${idle}空+${shareable}共享/${total}`
+  if (idle > 0) return `${tag} ${idle}空/${total} GPU`
+  if (shareable > 0) return `${tag} ${shareable}共享/${total} GPU`
+  if (inefficient > 0) return `${tag} ${inefficient}低效/${total} GPU`
+  if (saturated === total) return `${tag} ${total}/${total} 饱和`
+  return `${tag} ${highLoad}高+${saturated}饱/${total}`
+}
+
+function formatGpuDistCompact(counts: ReturnType<typeof countNvidiaGpuStates>): string {
+  const parts: string[] = []
+  if (counts.idle > 0) parts.push(`${counts.idle}空`)
+  if (counts.shareable > 0) parts.push(`${counts.shareable}共`)
+  if (counts.inefficient > 0) parts.push(`${counts.inefficient}低`)
+  if (counts.highLoad > 0) parts.push(`${counts.highLoad}高`)
+  if (counts.saturated > 0) parts.push(`${counts.saturated}饱`)
+  return parts.join(' ') || '无GPU'
+}
+
 export function buildStatusBarSummary(
   snapshot: BoardSnapshot,
   showStatusBar: boolean
@@ -887,49 +1059,84 @@ export function buildStatusBarSummary(
     }
   }
 
-  const parts: string[] = []
+  const gpuHostsCount = snapshot.hosts.filter(
+    (h) => h.online && h.nvidiaGpus && h.nvidiaGpus.length > 0
+  ).length
+  const isMultiHost = snapshot.hosts.length >= 3
+  const isLargeCluster = snapshot.hosts.length >= 4
+  const isMultiGpuHost = gpuHostsCount >= 2
+
+  const standardParts: string[] = []
+  const compactParts: string[] = []
   const tooltipLines: string[] = []
+
+  let clusterIdle = 0
+  let clusterShareable = 0
+  let clusterInefficient = 0
+  let clusterSaturated = 0
+  let clusterTotal = 0
+  let offlineCount = 0
+  let localCompactPart = ''
 
   for (const host of snapshot.hosts) {
     const tag = shortHostTag(host)
     if (!host.online) {
-      parts.push(`${tag} 离线`)
-      tooltipLines.push(`${host.label}: 离线 (${host.error || '不可达'})`)
+      offlineCount++
+      standardParts.push(`${tag} 离线`)
+      compactParts.push(`${tag}离线`)
+      tooltipLines.push(
+        isLargeCluster
+          ? `${tag}: 离线`
+          : `${host.label}: 离线 (${(host.error || '不可达').slice(0, 48)})`
+      )
       continue
     }
 
     if (host.nvidiaGpus && host.nvidiaGpus.length > 0) {
       const counts = countNvidiaGpuStates(host.nvidiaGpus)
-      const { total, idle, shareable, inefficient, highLoad, saturated, schedulable } = counts
-      let gpuTag = ''
-      if (idle > 0 && shareable > 0) {
-        gpuTag = `${tag} ${idle}空+${shareable}共享/${total}`
-      } else if (idle > 0) {
-        gpuTag = `${tag} ${idle}空/${total} GPU`
-      } else if (shareable > 0) {
-        gpuTag = `${tag} ${shareable}共享/${total} GPU`
-      } else if (inefficient > 0) {
-        gpuTag = `${tag} ${inefficient}低效/${total} GPU`
-      } else if (saturated === total) {
-        gpuTag = `${tag} ${total}/${total} 饱和`
-      } else {
-        gpuTag = `${tag} ${highLoad}高+${saturated}饱/${total}`
-      }
-      parts.push(gpuTag)
-      const cpuStr = host.cpu ? `CPU ${host.cpu.usagePct.toFixed(0)}%` : ''
-      const memStr = host.memory ? `RAM ${host.memory.usedPct.toFixed(0)}%` : ''
-      const distStr = formatGpuDistribution(counts)
-      tooltipLines.push(
-        `${host.label}: ${cpuStr} · ${memStr} · ${distStr} (可调度 ${schedulable}/${total})`
+      const { total, idle, shareable, inefficient, saturated, schedulable } = counts
+      clusterIdle += idle
+      clusterShareable += shareable
+      clusterInefficient += inefficient
+      clusterSaturated += saturated
+      clusterTotal += total
+
+      standardParts.push(
+        formatStatusBarGpuTag(tag, counts, isMultiGpuHost ? 'multi' : 'single')
       )
+      compactParts.push(formatStatusBarGpuTag(tag, counts, 'compact'))
+
+      const cpuNum = host.cpu ? `${host.cpu.usagePct.toFixed(0)}%` : '--'
+      const memNum = host.memory ? `${host.memory.usedPct.toFixed(0)}%` : '--'
+      if (isLargeCluster) {
+        tooltipLines.push(
+          `${host.label}: C${cpuNum} M${memNum} · ${formatGpuDistCompact(counts)} (${schedulable}/${total})`
+        )
+      } else if (isMultiHost) {
+        tooltipLines.push(
+          `${host.label}: CPU ${cpuNum}·RAM ${memNum} · ${formatGpuDistCompact(counts)} (${schedulable}/${total})`
+        )
+      } else {
+        const distStr = formatGpuDistribution(counts)
+        tooltipLines.push(
+          `${host.label}: CPU ${cpuNum} · RAM ${memNum} · ${distStr} (可调度 ${schedulable}/${total})`
+        )
+      }
     } else {
       const cpuPct = host.cpu ? `${Math.round(host.cpu.usagePct)}%` : '--'
-      parts.push(`${tag} ${cpuPct}`)
+      const part = `${tag} ${cpuPct}`
+      standardParts.push(part)
+      compactParts.push(part)
+      if (host.isLocal) localCompactPart = part
       const memStr = host.memory
         ? `RAM ${formatGiB(host.memory.usedBytes)}/${formatGiB(host.memory.totalBytes)}`
         : ''
       const gpuStr = host.appleGpu ? ` · GPU ${host.appleGpu.deviceUtilPct}%` : ''
-      tooltipLines.push(`${host.label}: CPU ${cpuPct} · ${memStr}${gpuStr}`)
+      tooltipLines.push(
+        isLargeCluster
+          ? `${tag}: C${cpuPct} · ${memStr}${gpuStr}`
+          : `${host.label}: CPU ${cpuPct} · ${memStr}${gpuStr}`
+      )
     }
   }
 
@@ -937,18 +1144,72 @@ export function buildStatusBarSummary(
   const hasWarn = snapshot.alerts.some((a) => a.severity === 'warn')
   const tone = hasDanger ? 'danger' : hasWarn ? 'warning' : 'neutral'
 
+  const alertPrefix = hasDanger ? '⚠ ' : ''
+  const standardText = `${alertPrefix}${standardParts.join(' · ') || 'Host Resources'}`
+  const compactText = `${alertPrefix}${compactParts.join(' · ') || 'Host Resources'}`
+
+  const buildClusterAggregateText = (shortShareLabel: boolean): string => {
+    const shareWord = shortShareLabel ? '共' : '共享'
+    const aggParts: string[] = []
+    if (localCompactPart) aggParts.push(localCompactPart)
+    const gpuSummary =
+      clusterIdle > 0 && clusterShareable > 0
+        ? `${gpuHostsCount}机GPU ${clusterIdle}空+${clusterShareable}${shareWord}/${clusterTotal}`
+        : clusterIdle > 0
+          ? `${gpuHostsCount}机GPU ${clusterIdle}空/${clusterTotal}`
+          : clusterShareable > 0
+            ? `${gpuHostsCount}机GPU ${clusterShareable}${shareWord}/${clusterTotal}`
+            : clusterInefficient > 0
+              ? `${gpuHostsCount}机GPU ${clusterInefficient}低效/${clusterTotal}`
+              : clusterSaturated === clusterTotal
+                ? `${gpuHostsCount}机GPU ${clusterTotal}/${clusterTotal}饱和`
+                : `${gpuHostsCount}机GPU 0可调/${clusterTotal}`
+    aggParts.push(gpuSummary)
+    if (offlineCount > 0) aggParts.push(`${offlineCount}离线`)
+    return `${alertPrefix}${aggParts.join(' · ')}`
+  }
+
+  let chosenText = standardText
+  if (gpuHostsCount >= 3 && clusterTotal > 0) {
+    // 3+ GPU hosts (e.g. 5-host / 28-GPU cluster): switch directly to compact cluster overview
+    chosenText = buildClusterAggregateText(false)
+    if (chosenText.length > 52) {
+      chosenText = buildClusterAggregateText(true)
+    }
+  } else if (isMultiGpuHost && standardText.length > 48) {
+    chosenText = compactText
+  }
+  if (chosenText.length > 56 && isMultiGpuHost && clusterTotal > 0) {
+    chosenText = buildClusterAggregateText(true)
+  }
+
+  // Orca enforces max 256 chars on statusBar.update tooltip — append alerts only within budget
+  const MAX_TOOLTIP_LEN = 250
+  const hostSection = tooltipLines.join('\n') || 'Host Resource Board'
+  let rawTooltip = hostSection
   if (snapshot.alerts.length > 0) {
-    tooltipLines.push('---')
-    for (const alert of snapshot.alerts.slice(0, 4)) {
-      tooltipLines.push(`• ${alert.title}: ${alert.detail}`)
+    if (isLargeCluster) {
+      const alertSummary = `⚠ ${snapshot.alerts.length}项告警: ${snapshot.alerts
+        .slice(0, 2)
+        .map((a) => a.title)
+        .join(' / ')}`
+      if (hostSection.length + 1 + alertSummary.length <= MAX_TOOLTIP_LEN) {
+        rawTooltip = `${hostSection}\n${alertSummary}`
+      }
+    } else {
+      const alertLines = ['---']
+      for (const alert of snapshot.alerts.slice(0, isMultiHost ? 2 : 4)) {
+        alertLines.push(`• ${alert.title}: ${alert.detail}`)
+      }
+      rawTooltip = `${hostSection}\n${alertLines.join('\n')}`
     }
   }
 
-  const alertPrefix = hasDanger ? '⚠ ' : ''
-  const rawTooltip = tooltipLines.join('\n') || 'Host Resource Board'
-  const tooltip = rawTooltip.length > 250 ? `${rawTooltip.slice(0, 247)}...` : rawTooltip
-  const rawText = `${alertPrefix}${parts.join(' · ') || 'Host Resources'}`
-  const text = rawText.length > 60 ? `${rawText.slice(0, 57)}...` : rawText
+  const tooltip =
+    rawTooltip.length > MAX_TOOLTIP_LEN
+      ? `${rawTooltip.slice(0, MAX_TOOLTIP_LEN - 3)}...`
+      : rawTooltip
+  const text = chosenText.length > 60 ? `${chosenText.slice(0, 57)}...` : chosenText
   return {
     text,
     tone,

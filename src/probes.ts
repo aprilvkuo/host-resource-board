@@ -1,25 +1,39 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawn, type ChildProcess } from 'node:child_process'
 import {
   evaluateHostAlerts,
+  isValidSshTarget,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
   parseRemoteHostSpecs,
+  resolveSpecRoutes,
   splitSections
 } from './parsers'
-import type { BoardSnapshot, HostSnapshot, PluginSettings, RemoteHostSpec } from './types'
+import type {
+  BoardSnapshot,
+  HostSnapshot,
+  PluginSettings,
+  RemoteHostRoute,
+  RemoteHostSpec
+} from './types'
 
-const execFileAsync = promisify(execFile)
+export interface CommandExecOptions {
+  timeout: number
+  maxBuffer: number
+  env?: Record<string, string | undefined>
+  input?: string
+}
 
 export type CommandExecFn = (
   file: string,
   args: string[],
-  options: { timeout: number; maxBuffer: number; env?: Record<string, string | undefined> }
+  options: CommandExecOptions
 ) => Promise<{ stdout: string; stderr: string }>
 
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024
+export const MAX_REMOTE_CONCURRENCY = 4
 
 export const MAC_PROBE_SCRIPT = [
+  'export LC_ALL=C LANG=C',
   'echo "===OS==="',
   'echo "Darwin"',
   'echo "===SYS==="',
@@ -97,6 +111,7 @@ export const LINUX_DISK_PROBE_SCRIPT = [
 ].join('\n')
 
 export const LINUX_PROBE_SCRIPT = [
+  'export LC_ALL=C LANG=C',
   'echo "===OS==="',
   'echo "Linux"',
   'echo "===HOST==="',
@@ -133,6 +148,7 @@ export const LINUX_PROBE_SCRIPT = [
 ].join('\n')
 
 export const REMOTE_DISPATCH_SCRIPT = [
+  'export LC_ALL=C LANG=C',
   'OS=$(uname -s 2>/dev/null || echo Linux)',
   'if [ "$OS" = "Darwin" ]; then',
   MAC_PROBE_SCRIPT,
@@ -155,17 +171,175 @@ export function buildExecEnv(): Record<string, string | undefined> {
   }
 }
 
-export const defaultExecRunner: CommandExecFn = async (file, args, options) => {
-  const result = await execFileAsync(file, args, {
-    timeout: options.timeout,
-    maxBuffer: options.maxBuffer,
-    env: options.env,
-    killSignal: 'SIGKILL'
-  })
-  return {
-    stdout: String(result.stdout ?? ''),
-    stderr: String(result.stderr ?? '')
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid
+  if (pid && process.platform !== 'win32') {
+    try {
+      process.kill(-pid, 'SIGKILL')
+      return
+    } catch {
+      // fall through to direct child kill
+    }
   }
+  try {
+    child.kill('SIGKILL')
+  } catch {
+    // ignore if already exited
+  }
+}
+
+export const defaultExecRunner: CommandExecFn = (file, args, options) => {
+  return new Promise((resolve, reject) => {
+    const useProcessGroup = process.platform !== 'win32'
+    const child = spawn(file, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: options.env,
+      detached: useProcessGroup
+    })
+
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutLen = 0
+    let stderrLen = 0
+    let settled = false
+    let timedOut = false
+    let bufferExceeded = false
+
+    const finishReject = (
+      err: Error & { killed?: boolean; signal?: string; code?: string | number; stderr?: string }
+    ) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      reject(err)
+    }
+
+    const finishResolve = () => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve({
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8')
+      })
+    }
+
+    const timer =
+      options.timeout > 0
+        ? setTimeout(() => {
+            timedOut = true
+            killProcessTree(child)
+            const stderr = Buffer.concat(stderrChunks).toString('utf8')
+            finishReject(
+              Object.assign(new Error(`Command timed out after ${options.timeout}ms`), {
+                killed: true,
+                signal: 'SIGKILL',
+                code: 'ETIMEDOUT',
+                stderr
+              })
+            )
+          }, options.timeout)
+        : null
+
+    if (timer && typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutLen += chunk.length
+      if (stdoutLen > options.maxBuffer) {
+        bufferExceeded = true
+        killProcessTree(child)
+        const stderr = Buffer.concat(stderrChunks).toString('utf8')
+        finishReject(
+          Object.assign(new Error('stdout maxBuffer length exceeded'), {
+            killed: true,
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+            stderr
+          })
+        )
+        return
+      }
+      stdoutChunks.push(chunk)
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrLen += chunk.length
+      if (stderrLen <= options.maxBuffer) {
+        stderrChunks.push(chunk)
+      }
+    })
+
+    child.on('error', (err) => {
+      killProcessTree(child)
+      finishReject(err as Error)
+    })
+
+    child.on('close', (code, signal) => {
+      if (settled || timedOut || bufferExceeded) return
+      const stderr = Buffer.concat(stderrChunks).toString('utf8')
+      if (code === 0) {
+        finishResolve()
+        return
+      }
+      finishReject(
+        Object.assign(
+          new Error(
+            signal
+              ? `Command terminated by signal ${signal}`
+              : `Command exited with code ${code ?? 'unknown'}`
+          ),
+          {
+            code: code ?? undefined,
+            signal: signal ?? undefined,
+            killed: Boolean(signal),
+            stderr
+          }
+        )
+      )
+    })
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE when remote SSH exits before consuming stdin
+      })
+      if (options.input !== undefined) {
+        const payload = options.input.endsWith('\n') ? options.input : `${options.input}\n`
+        child.stdin.end(payload)
+      } else {
+        child.stdin.end()
+      }
+    }
+  })
+}
+
+export function buildSshProbeArgs(route: RemoteHostRoute, sshTimeoutSec: number): string[] {
+  const connectTimeout = Math.max(2, Math.round(sshTimeoutSec))
+  const baseOpts = [
+    '-T',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    `ConnectTimeout=${connectTimeout}`,
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    'ServerAliveInterval=3',
+    '-o',
+    'ServerAliveCountMax=1'
+  ]
+
+  if (route.jumpHost) {
+    if (!isValidSshTarget(route.jumpHost) || !isValidSshTarget(route.target)) {
+      throw new Error(`Unsafe SSH route rejected: ${route.jumpHost}>${route.target}`)
+    }
+    return [...baseOpts, '--', route.jumpHost, 'ssh', ...baseOpts, '--', route.target, 'sh', '-s']
+  }
+
+  if (!isValidSshTarget(route.target)) {
+    throw new Error(`Unsafe SSH target rejected: ${route.target}`)
+  }
+  return [...baseOpts, '--', route.target, 'sh', '-s']
 }
 
 function summarizeExecError(err: unknown): string {
@@ -274,35 +448,34 @@ export async function probeRemoteHost(
 ): Promise<HostSnapshot> {
   const startedAt = now()
   const env = buildExecEnv()
+  const routes = resolveSpecRoutes(spec)
   const attemptedTargets: string[] = []
   const errors: string[] = []
-  const execTimeoutMs = Math.max(4000, (sshTimeoutSec + 4) * 1000)
 
-  for (const target of spec.candidates) {
-    attemptedTargets.push(target)
+  if (routes.length === 0) {
+    const collectedAt = now()
+    return makeOfflineHost({
+      id: spec.id,
+      label: spec.label,
+      isLocal: false,
+      error: '未配置合法 SSH 目标（已拦截非法字符）',
+      attemptedTargets,
+      collectedAt,
+      durationMs: Math.max(0, collectedAt - startedAt)
+    })
+  }
+
+  for (const route of routes) {
+    attemptedTargets.push(route.display)
+    const execTimeoutMs = Math.max(4000, (sshTimeoutSec + (route.jumpHost ? 6 : 4)) * 1000)
     try {
-      const { stdout } = await runner(
-        'ssh',
-        [
-          '-o',
-          'BatchMode=yes',
-          '-o',
-          `ConnectTimeout=${Math.max(2, Math.round(sshTimeoutSec))}`,
-          '-o',
-          'StrictHostKeyChecking=accept-new',
-          '-o',
-          'ServerAliveInterval=3',
-          '-o',
-          'ServerAliveCountMax=1',
-          target,
-          REMOTE_DISPATCH_SCRIPT
-        ],
-        {
-          timeout: execTimeoutMs,
-          maxBuffer: DEFAULT_MAX_BUFFER,
-          env
-        }
-      )
+      const args = buildSshProbeArgs(route, sshTimeoutSec)
+      const { stdout } = await runner('ssh', args, {
+        timeout: execTimeoutMs,
+        maxBuffer: DEFAULT_MAX_BUFFER,
+        env,
+        input: REMOTE_DISPATCH_SCRIPT
+      })
 
       const collectedAt = now()
       const durationMs = Math.max(0, collectedAt - startedAt)
@@ -314,7 +487,7 @@ export async function probeRemoteHost(
           id: spec.id,
           labelOverride: spec.label,
           isLocal: false,
-          connectedVia: target,
+          connectedVia: route.display,
           attemptedTargets,
           collectedAt,
           durationMs
@@ -325,13 +498,13 @@ export async function probeRemoteHost(
         id: spec.id,
         label: spec.label,
         isLocal: false,
-        connectedVia: target,
+        connectedVia: route.display,
         attemptedTargets,
         collectedAt,
         durationMs
       })
     } catch (err) {
-      errors.push(`${target}: ${summarizeExecError(err)}`)
+      errors.push(`${route.display}: ${summarizeExecError(err)}`)
     }
   }
 
@@ -347,6 +520,28 @@ export async function probeRemoteHost(
   })
 }
 
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length))
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+
+  async function runLane(): Promise<void> {
+    while (true) {
+      const idx = nextIdx++
+      if (idx >= items.length) return
+      results[idx] = await worker(items[idx], idx)
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runLane()))
+  return results
+}
+
 export async function collectBoardSnapshot(
   settings: PluginSettings,
   runner: CommandExecFn = defaultExecRunner,
@@ -354,12 +549,14 @@ export async function collectBoardSnapshot(
   platformOverride?: string
 ): Promise<BoardSnapshot> {
   const remoteSpecs = parseRemoteHostSpecs(settings.remoteHosts)
-  const tasks: Array<Promise<HostSnapshot>> = [
+  const [localHost, remoteHosts] = await Promise.all([
     probeLocalHost(settings, runner, now, platformOverride),
-    ...remoteSpecs.map((spec) => probeRemoteHost(spec, settings.sshTimeoutSec, runner, now))
-  ]
+    mapWithConcurrency(remoteSpecs, MAX_REMOTE_CONCURRENCY, (spec) =>
+      probeRemoteHost(spec, settings.sshTimeoutSec, runner, now)
+    )
+  ])
 
-  const hosts = await Promise.all(tasks)
+  const hosts = [localHost, ...remoteHosts]
   const alerts = hosts.flatMap((h) => h.alerts)
 
   return {

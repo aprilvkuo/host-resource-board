@@ -246,6 +246,12 @@ html, body {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
+.tabs.tabs-compact .tab-btn {
+  padding: 3.5px 7px;
+  font-size: 11px;
+  gap: 4px;
+}
+
 /* Status Dots */
 .dot {
   width: 7px;
@@ -264,6 +270,55 @@ html, body {
 .dot-high-load { background: var(--hrb-high-load); }
 .dot-saturated { background: var(--hrb-saturated); }
 
+/* Cluster GPU Summary Banner (3+ hosts / 2+ GPU nodes) */
+.cluster-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+}
+
+.cluster-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cluster-banner-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--orca-foreground, #0f172a);
+}
+
+.cluster-banner-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--orca-muted-foreground, #64748b);
+}
+
+.cluster-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--orca-muted, #e2e8f0);
+  overflow: hidden;
+  display: flex;
+  gap: 1px;
+}
+
+.cluster-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
 /* KPI Grid */
 .kpi-grid {
   display: grid;
@@ -274,6 +329,9 @@ html, body {
 @media (min-width: 760px) {
   .kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .kpi-grid.kpi-grid-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
@@ -287,6 +345,17 @@ html, body {
 
 .kpi-card {
   padding: 9px 10px;
+  min-width: 0;
+}
+
+.kpi-card-link {
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+
+.kpi-card-link:hover {
+  border-color: var(--orca-primary, #3b82f6);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
 .kpi-label {
@@ -300,15 +369,40 @@ html, body {
   gap: 6px;
 }
 
+.kpi-label span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kpi-val-row {
+  margin-top: 4px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.kpi-val-row .kpi-val {
+  margin-top: 0;
+}
+
 .kpi-val {
   margin-top: 4px;
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--orca-foreground, #0f172a);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.kpi-pill {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  flex-shrink: 0;
 }
 
 .kpi-sub {
@@ -318,6 +412,12 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.kpi-sub-secondary {
+  margin-top: 2px;
+  font-size: 10px;
+  opacity: 0.85;
 }
 
 /* Alerts */

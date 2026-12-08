@@ -130,19 +130,36 @@
     return parts.join(' · ') || '无 GPU'
   }
 
+  function shortGpuModel(name) {
+    const clean = String(name || '')
+      .replace(/^NVIDIA\s+/i, '')
+      .replace(/^GeForce\s+/i, '')
+      .trim()
+    const m = clean.match(
+      /^(H100|H200|H800|A100|A800|A10G?|L40S?|L4|V100|T4|B200|B100|RTX\s*\d{4}(?:\s*(?:Ti|SUPER))?)/i
+    )
+    return m ? m[1].replace(/\s+/g, ' ') : clean.split(/[\s-]+/)[0] || 'GPU'
+  }
+
   function renderTopbar(snap) {
     const hosts = snap.hosts || []
     const intervalSec = snap.refreshIntervalSec || 15
     const subtitle = `更新 ${fmtTime(snap.collectedAt)} · ${hosts.filter((h) => h.online).length}/${hosts.length} 台在线`
+    const overviewLabel = hosts.length >= 3 ? '多机总览' : hosts.length === 2 ? '双机总览' : '总览'
 
+    const compactTabs = hosts.length >= 4
     const tabsHtml = [
-      `<button class="tab-btn ${state.selectedView === 'all' ? 'active' : ''}" data-view="all">${hosts.length === 2 ? '双机总览' : '总览'}</button>`
+      `<button class="tab-btn ${state.selectedView === 'all' ? 'active' : ''}" data-view="all">${overviewLabel}</button>`
     ]
     for (const h of hosts) {
       const sev = hostSeverity(h)
       const dotCls = sev === 'danger' ? 'dot-danger' : sev === 'warn' ? 'dot-warn' : 'dot-ok'
       const gpuSuffix =
-        h.nvidiaGpus && h.nvidiaGpus.length > 0 ? ` (${h.nvidiaGpus.length}GPU)` : ''
+        h.nvidiaGpus && h.nvidiaGpus.length > 0
+          ? compactTabs
+            ? ` (${h.nvidiaGpus.length})`
+            : ` (${h.nvidiaGpus.length}GPU)`
+          : ''
       tabsHtml.push(
         `<button class="tab-btn ${state.selectedView === h.id ? 'active' : ''}" data-view="${escapeHtml(h.id)}"><span class="dot ${dotCls}"></span>${escapeHtml(h.label)}${escapeHtml(gpuSuffix)}</button>`
       )
@@ -164,17 +181,74 @@
             </button>
           </div>
         </div>
-        <div class="tabs" role="tablist">${tabsHtml.join('')}</div>
+        <div class="tabs ${compactTabs ? 'tabs-compact' : ''}" role="tablist">${tabsHtml.join('')}</div>
+      </div>
+    `
+  }
+
+  function renderClusterSummary(hosts) {
+    const gpuHosts = hosts.filter((h) => h.online && h.nvidiaGpus && h.nvidiaGpus.length > 0)
+    if (gpuHosts.length < 2) return ''
+
+    const allGpus = gpuHosts.flatMap((h) => h.nvidiaGpus || [])
+    const counts = countGpuStates(allGpus)
+    if (counts.total === 0) return ''
+
+    const usedMiB = allGpus.reduce((s, g) => s + g.usedMiB, 0)
+    const totalMiB = allGpus.reduce((s, g) => s + g.totalMiB, 0)
+    const vramPct = totalMiB > 0 ? ((usedMiB / totalMiB) * 100).toFixed(0) : '0'
+    const pct = (n) => ((n / counts.total) * 100).toFixed(2)
+
+    const pills = [
+      `<span class="badge mono" title="完全空闲 + 活跃计算·可尝试共享">可调度 ${counts.schedulable}/${counts.total}</span>`
+    ]
+    if (counts.idle > 0) {
+      pills.push(`<span class="badge badge-idle"><span class="dot dot-idle"></span>${counts.idle} 完全空闲</span>`)
+    }
+    if (counts.shareable > 0) {
+      pills.push(`<span class="badge badge-shareable"><span class="dot dot-shareable"></span>${counts.shareable} 可共享</span>`)
+    }
+    if (counts.inefficient > 0) {
+      pills.push(`<span class="badge badge-inefficient"><span class="dot dot-inefficient"></span>${counts.inefficient} 低效</span>`)
+    }
+    if (counts.highLoad > 0) {
+      pills.push(`<span class="badge badge-high-load"><span class="dot dot-high-load"></span>${counts.highLoad} 高负载</span>`)
+    }
+    if (counts.saturated > 0) {
+      pills.push(`<span class="badge badge-saturated"><span class="dot dot-saturated"></span>${counts.saturated} 饱和</span>`)
+    }
+
+    return `
+      <div class="panel cluster-banner">
+        <div class="cluster-banner-head">
+          <div class="cluster-banner-title">
+            <span>集群 GPU 总览</span>
+            <span class="badge mono">${gpuHosts.length} 机 · ${counts.total} 卡</span>
+          </div>
+          <div class="cluster-banner-meta mono">
+            <span>显存 ${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB (${vramPct}%)</span>
+          </div>
+        </div>
+        <div class="cluster-bar" title="${escapeHtml(formatGpuDist(counts))}">
+          ${counts.idle > 0 ? `<div class="bar-fill c-idle" style="width:${pct(counts.idle)}%"></div>` : ''}
+          ${counts.shareable > 0 ? `<div class="bar-fill c-shareable" style="width:${pct(counts.shareable)}%"></div>` : ''}
+          ${counts.inefficient > 0 ? `<div class="bar-fill c-inefficient" style="width:${pct(counts.inefficient)}%"></div>` : ''}
+          ${counts.highLoad > 0 ? `<div class="bar-fill c-high-load" style="width:${pct(counts.highLoad)}%"></div>` : ''}
+          ${counts.saturated > 0 ? `<div class="bar-fill c-saturated" style="width:${pct(counts.saturated)}%"></div>` : ''}
+        </div>
+        <div class="cluster-pills">${pills.join('')}</div>
       </div>
     `
   }
 
   function renderKpis(hosts) {
     const cards = []
+    const isMultiHost = hosts.length >= 3
+
     for (const h of hosts) {
       if (!h.online) {
         cards.push(`
-          <div class="panel kpi-card">
+          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
             <div class="kpi-label"><span>${escapeHtml(h.label)}</span><span class="dot dot-danger"></span></div>
             <div class="kpi-val mono text-danger">离线</div>
             <div class="kpi-sub">${escapeHtml(h.error || 'SSH 不可达')}</div>
@@ -186,8 +260,22 @@
       if (h.platform === 'macos') {
         const cpuDot = h.cpu && h.cpu.usagePct >= 85 ? 'dot-warn' : 'dot-ok'
         const memWarn = h.alerts.some((a) => a.title.includes('内存'))
+        if (isMultiHost && !h.isLocal) {
+          const sev = hostSeverity(h)
+          const dotCls = sev === 'danger' ? 'dot-danger' : sev === 'warn' ? 'dot-warn' : 'dot-ok'
+          const gpuPart = h.appleGpu ? ` · GPU ${h.appleGpu.deviceUtilPct}%` : ''
+          cards.push(`
+            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
+              <div class="kpi-label"><span>${escapeHtml(h.label)}</span><span class="dot ${dotCls}"></span></div>
+              <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'} / ${h.memory ? h.memory.usedPct.toFixed(0) + '%' : '--'}</div>
+              <div class="kpi-sub">${h.memory ? escapeHtml(fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes)) : ''}${escapeHtml(gpuPart)}</div>
+            </div>
+          `)
+          continue
+        }
+
         cards.push(`
-          <div class="panel kpi-card">
+          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
             <div class="kpi-label"><span>${escapeHtml(h.label)} CPU</span><span class="dot ${cpuDot}"></span></div>
             <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'}</div>
             <div class="kpi-sub">${h.cpu ? `${h.cpu.cores}核 · Load ${h.cpu.loadAvg[0].toFixed(1)}/${h.cpu.loadAvg[1].toFixed(1)}` : ''}</div>
@@ -201,7 +289,7 @@
         const swapPart =
           h.memory && h.memory.swapTotalBytes > 0 ? `Swap ${Math.round(h.memory.swapUsedPct)}%` : ''
         cards.push(`
-          <div class="panel kpi-card">
+          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
             <div class="kpi-label"><span>${escapeHtml(h.label)} 内存${h.appleGpu ? ' / GPU' : ''}</span><span class="dot ${memWarn ? 'dot-warn' : 'dot-ok'}"></span></div>
             <div class="kpi-val mono">${h.memory ? fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes) : '--'}</div>
             <div class="kpi-sub">${escapeHtml([pressurePart, swapPart].filter(Boolean).join(' · ') + gpuPart)}</div>
@@ -210,14 +298,65 @@
       } else {
         const cpuMemSev = hostSeverity(h)
         const cpuDot = cpuMemSev === 'danger' ? 'dot-danger' : cpuMemSev === 'warn' ? 'dot-warn' : 'dot-ok'
+        const hasGpus = Boolean(h.nvidiaGpus && h.nvidiaGpus.length > 0)
+
+        if (isMultiHost && hasGpus) {
+          const gpus = h.nvidiaGpus
+          const usedMiB = gpus.reduce((s, g) => s + g.usedMiB, 0)
+          const totalMiB = gpus.reduce((s, g) => s + g.totalMiB, 0)
+          const counts = countGpuStates(gpus)
+          const modelShort = shortGpuModel(gpus[0].name)
+          const gpuDotCls =
+            counts.idle > 0
+              ? 'dot-idle'
+              : counts.shareable > 0
+                ? 'dot-shareable'
+                : counts.inefficient > 0
+                  ? 'dot-inefficient'
+                  : counts.highLoad > 0
+                    ? 'dot-high-load'
+                    : 'dot-saturated'
+          const pillCls =
+            counts.idle > 0
+              ? 'badge-idle'
+              : counts.shareable > 0
+                ? 'badge-shareable'
+                : counts.inefficient > 0
+                  ? 'badge-inefficient'
+                  : counts.highLoad > 0
+                    ? 'badge-high-load'
+                    : 'badge-saturated'
+          const cpuSummary = h.cpu ? `CPU ${h.cpu.usagePct.toFixed(0)}%` : ''
+          const memSummary = h.memory
+            ? `RAM ${h.memory.usedPct.toFixed(0)}% (${fmtGiB(h.memory.usedBytes)}/${fmtGiB(h.memory.totalBytes)})`
+            : ''
+          const kpiTooltip = `${h.label} (${gpus.length}×${modelShort}) · 可调度 ${counts.schedulable}/${counts.total} (${counts.idle} 完全空闲 + ${counts.shareable} 可尝试共享) · ${counts.inefficient} 低效占卡 · ${counts.highLoad} 高负载 · ${counts.saturated} 饱和 · ${[cpuSummary, memSummary].filter(Boolean).join(' · ')}`
+
+          cards.push(`
+            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="${escapeHtml(kpiTooltip)}">
+              <div class="kpi-label">
+                <span>${escapeHtml(h.label)} · ${gpus.length}×${escapeHtml(modelShort)}</span>
+                <span class="dot ${gpuDotCls}"></span>
+              </div>
+              <div class="kpi-val-row">
+                <div class="kpi-val mono">${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB</div>
+                <span class="badge kpi-pill mono ${pillCls}">可调 ${counts.schedulable}/${counts.total}</span>
+              </div>
+              <div class="kpi-sub">${escapeHtml(formatGpuDist(counts))}</div>
+              <div class="kpi-sub kpi-sub-secondary mono">${escapeHtml([cpuSummary, memSummary].filter(Boolean).join(' · '))}</div>
+            </div>
+          `)
+          continue
+        }
+
         cards.push(`
-          <div class="panel kpi-card">
+          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
             <div class="kpi-label"><span>${escapeHtml(h.label)} CPU / 内存</span><span class="dot ${cpuDot}"></span></div>
             <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'} / ${h.memory ? h.memory.usedPct.toFixed(1) + '%' : '--'}</div>
             <div class="kpi-sub">${h.cpu ? `${h.cpu.cores}核` : ''}${h.memory ? ` · RAM ${fmtGiB(h.memory.usedBytes)}/${fmtGiB(h.memory.totalBytes)}` : ''}</div>
           </div>
         `)
-        if (h.nvidiaGpus && h.nvidiaGpus.length > 0) {
+        if (hasGpus) {
           const usedMiB = h.nvidiaGpus.reduce((s, g) => s + g.usedMiB, 0)
           const totalMiB = h.nvidiaGpus.reduce((s, g) => s + g.totalMiB, 0)
           const counts = countGpuStates(h.nvidiaGpus)
@@ -233,7 +372,7 @@
                     : 'dot-saturated'
           const kpiTooltip = `可调度 ${counts.schedulable}/${counts.total} (${counts.idle} 完全空闲 + ${counts.shareable} 活跃计算·可尝试共享) · ${counts.inefficient} 低效占卡 · ${counts.highLoad} 高负载计算 · ${counts.saturated} 资源饱和`
           cards.push(`
-            <div class="panel kpi-card" title="${escapeHtml(kpiTooltip)}">
+            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="${escapeHtml(kpiTooltip)}">
               <div class="kpi-label"><span>${escapeHtml(h.label)} ${h.nvidiaGpus.length}×GPU 显存</span><span class="dot ${gpuDotCls}"></span></div>
               <div class="kpi-val mono">${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB</div>
               <div class="kpi-sub">${escapeHtml(formatGpuDist(counts))}</div>
@@ -242,7 +381,8 @@
         }
       }
     }
-    return `<div class="kpi-grid">${cards.join('')}</div>`
+    const gridCls = cards.length === 3 || cards.length === 6 ? 'kpi-grid kpi-grid-3' : 'kpi-grid'
+    return `${renderClusterSummary(hosts)}<div class="${gridCls}">${cards.join('')}</div>`
   }
 
   function renderAlerts(alerts) {
@@ -705,7 +845,7 @@
                     </div>
                     <div class="kv">
                       <span>磁盘 / ${dataDisk ? `· ${escapeHtml(dataDisk.mount)}` : ''}</span>
-                      <span class="mono ${rootDisk && rootDisk.usedPct >= 90 ? 'text-danger' : ''}">
+                      <span class="mono ${(rootDisk && rootDisk.usedPct >= 90) || (dataDisk && dataDisk.usedPct >= 95) ? 'text-danger' : (rootDisk && rootDisk.usedPct >= 85) || (dataDisk && dataDisk.usedPct >= 90) ? 'text-warn' : ''}">
                         ${rootDisk ? `${rootDisk.usedPct}% (余${escapeHtml(fmtGiB(rootDisk.availBytes))})` : '--'}
                         ${dataDisk ? ` · ${dataDisk.usedPct}% (余${escapeHtml(fmtGiB(dataDisk.availBytes))})` : ''}
                       </span>
@@ -723,7 +863,12 @@
   }
 
   function renderOfflineHost(host) {
-    const targets = host.attemptedTargets && host.attemptedTargets.length ? host.attemptedTargets.join(' → ') : host.label
+    const targets =
+      host.attemptedTargets && host.attemptedTargets.length
+        ? host.attemptedTargets.join(
+            host.attemptedTargets.some((t) => t.includes('→')) ? ' / ' : ' → '
+          )
+        : host.label
     return `
       <section class="panel" data-host-id="${escapeHtml(host.id)}">
         <div class="section-head">
@@ -736,7 +881,7 @@
         </div>
         <div class="offline-box">
           <div class="offline-err">${escapeHtml(host.error || 'SSH 连接超时或认证失败')}</div>
-          <div class="offline-hint">请检查本机 ~/.ssh/config 与免密 SSH 连通性，或在 Orca Settings → Plugins → Host Resource Board 调整 remoteHosts / sshTimeoutSec。</div>
+          <div class="offline-hint">请检查本机 ~/.ssh/config 与免密 SSH 连通性（支持 primary|fallback 与 jump&gt;target 跳板语法），或在 Orca Settings → Plugins → Host Resource Board 调整 remoteHosts / sshTimeoutSec。</div>
         </div>
       </section>
     `
@@ -795,7 +940,7 @@
         </div>
         <div class="footer-meta">
           <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
-          <span class="mono">Host Resource Board v0.2.1</span>
+          <span class="mono">Host Resource Board v0.3.0</span>
         </div>
       </div>
     `
@@ -849,7 +994,8 @@
     if (!root) return
 
     root.addEventListener('click', (ev) => {
-      const target = ev.target && ev.target.closest ? ev.target.closest('button') : null
+      const target =
+        ev.target && ev.target.closest ? ev.target.closest('button, [data-view]') : null
       if (!target) return
 
       const action = target.getAttribute('data-action')

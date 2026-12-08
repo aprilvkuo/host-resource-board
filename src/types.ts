@@ -6,10 +6,17 @@ export interface PluginSettings {
   showStatusBar: boolean
 }
 
+export interface RemoteHostRoute {
+  target: string
+  jumpHost?: string
+  display: string
+}
+
 export interface RemoteHostSpec {
   id: string
   label: string
   candidates: string[]
+  routes?: RemoteHostRoute[]
 }
 
 export interface CpuMetrics {

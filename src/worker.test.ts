@@ -233,3 +233,94 @@ test('worker isolates offline remote host without failing local host snapshot', 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker collects 5 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 via jump SSH) and updates cluster status bar', async () => {
+  let cleanup: (() => void) | null = null
+  const host = mockHost({
+    capabilities: ['settings:own'],
+    settings: {
+      remoteHosts:
+        'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224',
+      refreshIntervalSec: 15,
+      sshTimeoutSec: 6,
+      localHostLabel: '',
+      showStatusBar: true
+    }
+  })
+
+  const mockMain = {
+    default(orca: OrcaWorkerApi) {
+      cleanup = activateWithDeps(orca, {
+        platform: 'darwin',
+        disableBackgroundPolling: true,
+        now: () => 1796100000000,
+        runner: async (bin, args) => {
+          if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
+          if (bin === 'ssh') {
+            if (args.includes('guohongjie@172.28.4.52')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-052').replaceAll(
+                  'NVIDIA A100-SXM4-80GB',
+                  'NVIDIA H100'
+                ),
+                stderr: ''
+              }
+            }
+            if (args.includes('root@172.28.4.16')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-016'),
+                stderr: ''
+              }
+            }
+            if (args.includes('root@172.27.128.224')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'm7-model-gpu16').replaceAll(
+                  'NVIDIA A100-SXM4-80GB',
+                  'NVIDIA GeForce RTX 3090'
+                ),
+                stderr: ''
+              }
+            }
+            return { stdout: MOCK_LINUX_OUT, stderr: '' }
+          }
+          return { stdout: '', stderr: '' }
+        }
+      })
+    },
+    deactivate() {
+      cleanup?.()
+    }
+  }
+
+  const worker = await mountWorker(mockMain, { host })
+  const snap = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
+  assert.equal(snap.hosts.length, 5)
+  assert.equal(snap.hosts[0].isLocal, true)
+  assert.equal(snap.hosts[1].label, 'gpu3')
+  assert.equal(snap.hosts[1].connectedVia, 'gpu3_ali')
+  assert.equal(snap.hosts[2].label, 'gpu52')
+  assert.equal(snap.hosts[2].hostname, 'ucloud-wlcb-gpu-052')
+  assert.equal(snap.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52')
+  assert.equal(snap.hosts[3].label, 'gpu16')
+  assert.equal(snap.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16')
+  assert.equal(snap.hosts[4].label, 'gpu224')
+  assert.equal(snap.hosts[4].connectedVia, 'gpu3_ali → 172.27.128.224')
+
+  const sbCalls = worker.host.callsOf('statusBar.update')
+  assert.equal(sbCalls.length, 1)
+  const sbCall = sbCalls[0] as unknown as {
+    params?: { text?: string; tooltip?: string }
+    input?: { text?: string; tooltip?: string }
+    args?: { text?: string; tooltip?: string }
+    text?: string
+    tooltip?: string
+  }
+  const sbPayload = sbCall.params ?? sbCall.input ?? sbCall.args ?? sbCall
+  assert.ok(String(sbPayload.text || '').includes('4机GPU 4空/8'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu3:'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu52:'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu16:'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu224:'))
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

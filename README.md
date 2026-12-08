@@ -11,7 +11,7 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
 - **Single-Roundtrip SSH Remote Probe**:
   - Auto-detects remote OS (`uname -s`): supports both **Linux + NVIDIA (`nvidia-smi`)** and **remote macOS** hosts.
   - Real-time CPU % via dual `/proc/stat` sampling, Load Avg anomaly detection, RAM/Cache/Swap, safe block-filesystem `df` (avoids hanging on stale NFS/FUSE mounts), and per-GPU compute utilization, memory controller utilization (`utilization.memory`), VRAM, temperature, power/TDP %, **5-tier shared-scheduling GPU states** (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) with rolling low-compute duration tracking, plus PID/user/command process attribution.
-  - Supports `primary|fallback` SSH routing (e.g. `gpu3_ali|gpu3`) and per-host fault isolation.
+  - Supports direct `primary|fallback` SSH routing (e.g. `gpu3=gpu3_ali|gpu3`), **jump-host SSH routing (`jump>target`)** with fallback (e.g. `gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52`) using stdin-piped `sh -s` execution with strict target validation, and per-host fault isolation.
 - **Interactive Orca Sidebar Panel (`Host Resources`)**:
   - Native Orca light/dark theme adaptation (`--orca-*` variables).
   - Switch between Overview / Local Host / Each Remote Host.
@@ -19,7 +19,7 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
   - Collapsible Top CPU/Memory processes & disk usage (preserves expanded state across live refreshes).
   - Manual refresh, auto-refresh pause/resume, and automatic polling pause on `visibilitychange`.
 - **Live Status Bar Item**:
-  - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共享/8`) with warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
+  - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共/8 · gpu52 1空/6`, automatically switching to cluster overview `Mac 24% · 4机GPU 5空+8共享/28` when monitoring 3+ GPU hosts) with full per-host 5-tier breakdown in the hover tooltip and warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
 
 ## 5-Tier GPU Status Model (Shared-Scheduling View)
 
@@ -61,7 +61,7 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `remoteHosts` | string | `gpu3_ali\|gpu3` | Comma-separated SSH hosts. Supports `primary\|fallback` and optional `Label=primary\|fallback`. Leave blank for local host only. |
+| `remoteHosts` | string | `gpu3=gpu3_ali\|gpu3, gpu52=gpu3_ali\|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali\|gpu3>root@172.28.4.16, gpu224=gpu3_ali\|gpu3>root@172.27.128.224` | Comma-separated SSH hosts. Supports `Label=primary\|fallback` and jump-host `Label=jump1\|jump2>user@target` syntax. Leave blank for local host only. |
 | `refreshIntervalSec` | number | `15` | Polling interval in seconds (`5`–`300`). |
 | `sshTimeoutSec` | number | `6` | Per-host SSH connection timeout in seconds (`2`–`30`). |
 | `localHostLabel` | string | `""` | Custom display name for the local machine (auto-detects e.g. `Mac mini (M4)` or `MacBook Pro` when blank). |
@@ -69,13 +69,13 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 ### Example Configurations
 
-- **Mac mini monitoring `gpu3` (default)**:
-  - `remoteHosts`: `gpu3_ali|gpu3`
-- **MacBook Pro monitoring local MBP + `gpu3` + Mac mini**:
-  - Ensure `gpu3_ali` / `gpu3` and `mac-mini` are reachable via key-based SSH in `~/.ssh/config`.
-  - `remoteHosts`: `gpu3_ali|gpu3, Mac mini=mac-mini`
-- **Multi-GPU cluster monitoring**:
-  - `remoteHosts`: `gpu3_ali|gpu3, gpu52, gpu224`
+- **Default (5-host / 28-GPU cluster: local Mac + `gpu3` + `gpu52` + `gpu16` + `gpu224`)**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224`
+  - Works out of the box on any Mac mini / MacBook Pro that has `gpu3_ali`/`gpu3` SSH access — no separate SSH config or keys for internal GPU nodes needed on the client.
+- **MacBook Pro monitoring local MBP + 4 GPU nodes + Mac mini**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, Mac mini=mac-mini`
+- **Dual-host lightweight setup (`local` + `gpu3` only)**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3`
 
 ## Commands
 
@@ -83,6 +83,12 @@ Configure under **Settings → Plugins → Host Resource Board**:
 - `Host Resource Board: Refresh All Hosts` (`host-resource-board.refresh`)
 
 ## Changelog
+
+### v0.3.0
+- Added native **jump-host SSH probing (`jump>target` and `primary|fallback>target`)** so internal GPU nodes (`gpu52` 6×H100, `gpu16` 8×A100, `gpu224` 6×RTX 3090) work out of the box via `gpu3_ali|gpu3` without per-client `~/.ssh/config` setup.
+- Switched remote probe execution to `spawn` + stdin piping (`sh -s`) with `LC_ALL=C LANG=C` locale normalization (fixing non-English hosts like `gpu224` `zh_CN` `free -b`), strict SSH target validation, bounded remote concurrency (`MAX_REMOTE_CONCURRENCY = 4`), and process-group `SIGKILL` cleanup on timeout.
+- Updated default `remoteHosts` to monitor all 4 GPU nodes (5 hosts / 28 GPUs total: `gpu3`, `gpu52`, `gpu16`, `gpu224`), keeping `capabilities` strictly unchanged (`settings:own`) for seamless zero-approval updates.
+- Upgraded UI and status bar for 5-host clusters: compact top tabs (`多机总览`, `Mac mini (M4)`, `gpu3 (8)`, `gpu52 (6)`, `gpu16 (8)`, `gpu224 (6)`), 28-GPU cluster summary banner with stacked 5-tier bar, clickable per-host KPI cards, `via jump → target` badges, and automatic cluster-compact status bar (`Mac 24% · 4机GPU 5空+8共享/28`) with full per-host 5-tier tooltip details.
 
 ### v0.2.1
 - Hardened remote Linux disk probing to select only local block devices (`/dev/*` excluding `/dev/loop*`, plus local ZFS datasets) from `/proc/mounts` via POSIX `awk`, deduplicating bind mounts per device and invoking `timeout 3 df -kP -- <mountpoints>` so `df` never calls `statfs()` on `fuse.ceph-fuse`, `fuse.juicefs`, `fuse.*`, `nfs`/`nfs4`, `cifs`/`smb3`, `autofs`, `squashfs`, or `overlay` mounts (preventing unkillable `D`-state `df` leaks when FUSE mounts hang).
