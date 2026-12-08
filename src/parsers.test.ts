@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { assert, test } from 'orca/testing'
 import {
   buildStatusBarSummary,
@@ -6,11 +8,20 @@ import {
   formatGpuDistribution,
   friendlyMacModel,
   GpuHistoryTracker,
+  isLinuxLocalDiskSource,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
   parseRemoteHostSpecs
 } from './parsers'
-import { probeRemoteHost } from './probes'
+import {
+  LINUX_DF_FALLBACK_EXCLUDE_ARGS,
+  LINUX_DISK_PROBE_SCRIPT,
+  LINUX_LOCAL_MOUNTS_AWK,
+  LINUX_PROBE_SCRIPT,
+  probeRemoteHost
+} from './probes'
+
+const execFileAsync = promisify(execFile)
 import type { BoardSnapshot, HostSnapshot } from './types'
 
 const SAMPLE_MAC_OUTPUT = `===OS===
@@ -590,4 +601,167 @@ test('buildStatusBarSummary formats scheduling-oriented GPU summary, tooltip, an
 
   const hidden = buildStatusBarSummary(board, false)
   assert.equal(hidden.visible, false)
+})
+test('LINUX_LOCAL_MOUNTS_AWK selects only local block/ZFS mounts and excludes FUSE, NFS, squashfs, and bind mounts', async () => {
+  const sampleProcMounts = [
+    'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0',
+    'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0',
+    'udev /dev devtmpfs rw,nosuid,relatime 0 0',
+    'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0',
+    '/dev/mapper/ubuntu--vg-ubuntu--lv /var/lib/docker/mounts/root-bind ext4 rw,relatime 0 0',
+    '/dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw,relatime,stripe=64 0 0',
+    '/dev/nvme1n1 /mnt/disk1 ext4 rw,relatime 0 0',
+    '/dev/nvme2n1 /mnt/zt/local ext4 rw,relatime 0 0',
+    '/dev/nvme2n1 /mnt/disk2 ext4 rw,relatime 0 0',
+    '/dev/nvme2n1 /mnt/disk2/nested-bind ext4 rw,relatime 0 0',
+    '/dev/nvme3n1 /mnt/my\\040data xfs rw,relatime 0 0',
+    '/dev/sdb1 /mnt/btrfs-pool btrfs rw,relatime 0 0',
+    '/dev/sdb1 /mnt/btrfs-pool/home btrfs rw,relatime 0 0',
+    '/dev/sdc1 /mnt/flash f2fs rw,relatime 0 0',
+    '/dev/sda1 /boot/efi vfat rw,relatime 0 0',
+    'rpool/ROOT/ubuntu /mnt/zfs zfs rw,xattr,noacl 0 0',
+    'ceph-fuse /mnt/ceph_data fuse.ceph-fuse rw,nosuid,nodev,relatime,allow_other 0 0',
+    'JuiceFS:ucloud-wlcb-juicefs /mnt/data fuse.juicefs rw,relatime,allow_other 0 0',
+    'user@host:/remote /mnt/ssh fuse.sshfs rw,nosuid,nodev 0 0',
+    's3fs /mnt/s3 fuse.s3fs rw,nosuid,nodev 0 0',
+    'ossfs /mnt/oss fuse.ossfs rw,nosuid,nodev 0 0',
+    '/dev/fuse /mnt/custom-fuse fuse.custom rw,nosuid,nodev 0 0',
+    'fusectl /sys/fs/fuse/connections fusectl rw,nosuid,nodev,noexec,relatime 0 0',
+    '172.28.4.16:/mnt/disk3/zengzhitao /mnt/disk3/zengzhitao nfs4 rw,relatime,hard 0 0',
+    '172.28.4.16:/export/legacy /mnt/nfs3 nfs rw,relatime 0 0',
+    '//10.0.0.5/share /mnt/cifs cifs rw,relatime 0 0',
+    '//10.0.0.5/share3 /mnt/smb3 smb3 rw,relatime 0 0',
+    'systemd-1 /proc/sys/fs/binfmt_misc autofs rw,relatime 0 0',
+    '/dev/loop0 /snap/core22/3129 squashfs ro,nodev,relatime 0 0',
+    '/dev/loop1 /mnt/loop-ext4 ext4 ro,relatime 0 0',
+    'overlay /var/lib/docker/rootfs/overlayfs/abc overlay rw,relatime 0 0',
+    '/dev/sdd1 /mnt/bad\\012line ext4 rw,relatime 0 0'
+  ].join('\n')
+
+  const piped = await execFileAsync(
+    '/bin/sh',
+    ['-c', `printf '%s\n' "$1" | awk '${LINUX_LOCAL_MOUNTS_AWK}'`, '--', sampleProcMounts],
+    { timeout: 5000, maxBuffer: 1024 * 1024 }
+  )
+
+  const mounts = piped.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  assert.deepEqual(mounts, [
+    '/',
+    '/mnt/disk1',
+    '/mnt/disk2',
+    '/mnt/my data',
+    '/mnt/btrfs-pool',
+    '/mnt/flash',
+    '/boot/efi',
+    '/mnt/zfs'
+  ])
+
+  // Verify empty /proc/mounts yields empty list cleanly
+  const emptyRes = await execFileAsync(
+    '/bin/sh',
+    ['-c', `printf '' | awk '${LINUX_LOCAL_MOUNTS_AWK}'`],
+    { timeout: 5000, maxBuffer: 1024 * 1024 }
+  )
+  assert.equal(emptyRes.stdout.trim(), '')
+})
+
+test('LINUX_PROBE_SCRIPT never runs bare df -lkP or blocking FUSE commands and guards fallback df', () => {
+  assert.equal(LINUX_PROBE_SCRIPT.includes('df -lkP'), false)
+  assert.equal(LINUX_PROBE_SCRIPT.includes('lsof'), false)
+  assert.equal(LINUX_PROBE_SCRIPT.includes('du '), false)
+  assert.ok(LINUX_DISK_PROBE_SCRIPT.includes('/proc/mounts'))
+  assert.ok(LINUX_DISK_PROBE_SCRIPT.includes('df -kP -- "$@"'))
+  assert.ok(LINUX_DISK_PROBE_SCRIPT.includes(`${LINUX_DF_FALLBACK_EXCLUDE_ARGS} -- /`))
+  for (const fsType of [
+    'fuse',
+    'fuse.ceph-fuse',
+    'fuse.juicefs',
+    'fuse.sshfs',
+    'fuse.s3fs',
+    'fuse.ossfs',
+    'fusectl',
+    'nfs',
+    'nfs4',
+    'cifs',
+    'smb3',
+    'autofs',
+    'tmpfs',
+    'devtmpfs',
+    'squashfs',
+    'overlay'
+  ]) {
+    assert.ok(
+      LINUX_DF_FALLBACK_EXCLUDE_ARGS.includes(`-x ${fsType}`),
+      `fallback should exclude ${fsType}`
+    )
+  }
+})
+
+test('parseLinuxProbeOutput filters non-local disk sources and deduplicates bind mounts', () => {
+  assert.equal(isLinuxLocalDiskSource('/dev/nvme2n1'), true)
+  assert.equal(isLinuxLocalDiskSource('rpool/ROOT/ubuntu'), true)
+  assert.equal(isLinuxLocalDiskSource('ceph-fuse'), false)
+  assert.equal(isLinuxLocalDiskSource('JuiceFS:ucloud-wlcb-juicefs'), false)
+  assert.equal(isLinuxLocalDiskSource('172.28.4.16:/mnt/disk3/zengzhitao'), false)
+  assert.equal(isLinuxLocalDiskSource('//server/share'), false)
+  assert.equal(isLinuxLocalDiskSource('/dev/loop0'), false)
+  assert.equal(isLinuxLocalDiskSource('overlay'), false)
+
+  const rawWithFuseAndBindMounts = `===OS===
+Linux
+===HOST===
+gpu3-bind-test
+===CPU_INFO===
+64
+Model name: Intel Xeon
+===CPU_STAT===
+cpu 100 0 100 800 0 0 0 0 0 0
+cpu 200 0 150 1450 0 0 0 0 0 0
+===LOAD===
+1.20 1.10 1.00 1/200 1000
+===UPTIME===
+3600.0 10000.0
+===MEM===
+              total        used        free      shared  buff/cache   available
+Mem:    549755813888 109951162777 300000000000 1000000 139804651111 420000000000
+Swap:     8589930496            0   8589930496
+===DISK===
+Filesystem                        1024-blocks       Used  Available Capacity Mounted on
+/dev/mapper/ubuntu--vg-ubuntu--lv   918663076  192875532  679048296      23% /var/lib/docker/root-bind
+/dev/mapper/ubuntu--vg-ubuntu--lv   918663076  192875532  679048296      23% /
+/dev/nvme2n1                       7442102488 4619284996 2447727812      66% /mnt/zt/local
+/dev/nvme2n1                       7442102488 4619284996 2447727812      66% /mnt/disk2
+/dev/nvme3n1                       7442102488 1000000000 6000000000      15% /mnt/my data
+ceph-fuse                         75497472000 55038189568 20459282432    73% /mnt/ceph_data
+JuiceFS:ucloud-wlcb-juicefs       99999999999 11111111111 88888888888    12% /mnt/data
+172.28.4.16:/mnt/disk3/zengzhitao  7442102488 6022242036 1044770772      86% /mnt/disk3/zengzhitao
+/dev/loop0                              65536      65536          0     100% /snap/core22/3129
+overlay                             918663076  192875532  679048296      23% /var/lib/docker/rootfs/overlayfs/abc
+===PS_CPU===
+100 root 1.0 0.1 1024 bash
+===PS_MEM===
+100 root 1.0 0.1 1024 bash
+`
+
+  const host = parseLinuxProbeOutput(rawWithFuseAndBindMounts, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali',
+    collectedAt: 1796100000000,
+    durationMs: 200
+  })
+
+  assert.deepEqual(
+    host.disks.map((d) => ({ mount: d.mount, filesystem: d.filesystem })),
+    [
+      { mount: '/', filesystem: '/dev/mapper/ubuntu--vg-ubuntu--lv' },
+      { mount: '/mnt/disk2', filesystem: '/dev/nvme2n1' },
+      { mount: '/mnt/my data', filesystem: '/dev/nvme3n1' }
+    ]
+  )
 })

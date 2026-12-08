@@ -48,6 +48,54 @@ export const MAC_PROBE_SCRIPT = [
   'ps -arcwwwxo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 8 || true'
 ].join('\n')
 
+export const LINUX_LOCAL_MOUNTS_AWK = [
+  'NF >= 3 {',
+  '  dev = $1; mp = $2; fs = $3',
+  '  if (fs ~ /^(fuse(\\..*)?|fusectl|nfs4?|cifs|smb3?|autofs|tmpfs|devtmpfs|squashfs|overlay|sshfs|glusterfs|ceph|lustre|9p|rpc_pipefs|nsfs|proc|sysfs|cgroup2?|debugfs|tracefs|ramfs)$/) next',
+  '  if (fs !~ /^(ext[234]|xfs|btrfs|zfs|f2fs|vfat|jfs|reiserfs|bcachefs|ntfs3|exfat)$/) next',
+  '  if (!((dev ~ /^\\/dev\\// && dev !~ /^\\/dev\\/loop/) || (fs == "zfs" && dev !~ /:/))) next',
+  '  if (mp ~ /\\\\01[12]/) next',
+  '  gsub(/\\\\040/, " ", mp)',
+  '  depth = (mp == "/") ? 0 : split(mp, _p, "/")',
+  '  if (!(dev in best) || depth < best_d[dev] || (depth == best_d[dev] && length(mp) < length(best[dev]))) {',
+  '    if (!(dev in best)) order[++n] = dev',
+  '    best[dev] = mp',
+  '    best_d[dev] = depth',
+  '  }',
+  '}',
+  'END {',
+  '  for (i = 1; i <= n; i++) {',
+  '    m = best[order[i]]',
+  '    if (!seen_mp[m]++) print m',
+  '  }',
+  '}'
+].join('\n')
+
+export const LINUX_DF_FALLBACK_EXCLUDE_ARGS =
+  '-x fuse -x fuse.ceph-fuse -x fuse.juicefs -x fuse.sshfs -x fuse.s3fs -x fuse.ossfs -x fusectl -x nfs -x nfs4 -x cifs -x smb3 -x autofs -x tmpfs -x devtmpfs -x squashfs -x overlay'
+
+export const LINUX_DISK_PROBE_SCRIPT = [
+  `awk '${LINUX_LOCAL_MOUNTS_AWK}' /proc/mounts 2>/dev/null | (`,
+  '  set --',
+  '  while IFS= read -r _m; do',
+  '    [ -n "$_m" ] && set -- "$@" "$_m"',
+  '  done',
+  '  if [ "$#" -gt 0 ]; then',
+  '    if command -v timeout >/dev/null 2>&1; then',
+  '      timeout 3 df -kP -- "$@" 2>/dev/null || true',
+  '    else',
+  '      df -kP -- "$@" 2>/dev/null || true',
+  '    fi',
+  '  else',
+  '    if command -v timeout >/dev/null 2>&1; then',
+  `      timeout 3 df -kP ${LINUX_DF_FALLBACK_EXCLUDE_ARGS} -- / 2>/dev/null || true`,
+  '    else',
+  `      df -kP ${LINUX_DF_FALLBACK_EXCLUDE_ARGS} -- / 2>/dev/null || true`,
+  '    fi',
+  '  fi',
+  ')'
+].join('\n')
+
 export const LINUX_PROBE_SCRIPT = [
   'echo "===OS==="',
   'echo "Linux"',
@@ -67,8 +115,7 @@ export const LINUX_PROBE_SCRIPT = [
   'echo "===MEM==="',
   'free -b 2>/dev/null || true',
   'echo "===DISK==="',
-  'MOUNTS=$(awk \'$3 ~ /^(ext[234]|xfs|btrfs|zfs)$/ {print $2}\' /proc/mounts 2>/dev/null | sort -u)',
-  'if [ -n "$MOUNTS" ]; then df -kP $MOUNTS 2>/dev/null || true; else df -kP / 2>/dev/null || true; fi',
+  LINUX_DISK_PROBE_SCRIPT,
   'if command -v nvidia-smi >/dev/null 2>&1; then',
   '  echo "===GPU==="',
   '  nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null || true',

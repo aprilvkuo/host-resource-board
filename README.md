@@ -84,6 +84,11 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 ## Changelog
 
+### v0.2.1
+- Hardened remote Linux disk probing to select only local block devices (`/dev/*` excluding `/dev/loop*`, plus local ZFS datasets) from `/proc/mounts` via POSIX `awk`, deduplicating bind mounts per device and invoking `timeout 3 df -kP -- <mountpoints>` so `df` never calls `statfs()` on `fuse.ceph-fuse`, `fuse.juicefs`, `fuse.*`, `nfs`/`nfs4`, `cifs`/`smb3`, `autofs`, `squashfs`, or `overlay` mounts (preventing unkillable `D`-state `df` leaks when FUSE mounts hang).
+- Added explicit FUSE/network/virtual `-x` exclusion flags on the `/` fallback path and defense-in-depth source filtering + bind-mount deduplication in `parseLinuxProbeOutput`.
+- Kept `orca-plugin.json` capabilities strictly unchanged (`settings:own`) for seamless zero-approval updates.
+
 ### v0.2.0
 - Upgraded NVIDIA GPU classification to a 5-tier shared-scheduling model (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) using compute util, memory-controller util (`utilization.memory`), VRAM %, power/TDP %, temperature, and per-GPU rolling low-compute duration tracking.
 - Added concise per-GPU headroom/bottleneck diagnosis (`statusReason`) and memory-bandwidth visualization across GPU Card Matrix and Detail Table views.

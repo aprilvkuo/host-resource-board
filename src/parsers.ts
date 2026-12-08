@@ -229,15 +229,44 @@ function parsePsLines(text: string, limit = 5): ProcessInfo[] {
   return out
 }
 
+const NON_LOCAL_LINUX_FS_SOURCE_RE =
+  /^(\/dev\/loop|tmpfs|devtmpfs|overlay|squashfs|udev|none|ceph-fuse|fuse(?:\b|\.)|juicefs:|s3fs|ossfs|sshfs|nfsd|sunrpc|systemd-)/i
+
+export function isLinuxLocalDiskSource(filesystem: string): boolean {
+  const src = filesystem.trim()
+  if (!src) return false
+  if (NON_LOCAL_LINUX_FS_SOURCE_RE.test(src)) return false
+  if (src.includes(':') || src.startsWith('//')) return false
+  return true
+}
+
+function mountPathDepth(mount: string): number {
+  if (mount === '/') return 0
+  return mount.split('/').filter(Boolean).length
+}
+
+function isPreferredMount(candidate: string, existing: string): boolean {
+  if (candidate === existing) return false
+  if (candidate === '/') return true
+  if (existing === '/') return false
+  const candDepth = mountPathDepth(candidate)
+  const existDepth = mountPathDepth(existing)
+  if (candDepth !== existDepth) return candDepth < existDepth
+  return candidate.length < existing.length
+}
+
 function parseDfLines(text: string, isMac: boolean): DiskMetrics[] {
   const disks: DiskMetrics[] = []
   const seenMounts = new Set<string>()
+  const devIndexMap = new Map<string, number>()
+
   for (const rawLine of text.split('\n')) {
     const line = rawLine.trim()
     if (!line || line.startsWith('Filesystem')) continue
     const parts = line.split(/\s+/)
     if (parts.length < 6) continue
     const filesystem = parts[0]
+    if (!isMac && !isLinuxLocalDiskSource(filesystem)) continue
     const totalKb = Number(parts[1])
     const usedKb = Number(parts[2])
     const availKb = Number(parts[3])
@@ -250,16 +279,32 @@ function parseDfLines(text: string, isMac: boolean): DiskMetrics[] {
     const mount = isMac ? parts.slice(parts.length - 1).join(' ') : parts.slice(5).join(' ')
     const normalizedMount = mount.trim()
     if (!normalizedMount || seenMounts.has(normalizedMount)) continue
-    seenMounts.add(normalizedMount)
 
-    disks.push({
+    const entry: DiskMetrics = {
       mount: normalizedMount,
       filesystem,
       totalBytes: totalKb * 1024,
       usedBytes: usedKb * 1024,
       availBytes: availKb * 1024,
       usedPct: Number.isFinite(usedPct) ? usedPct : round1((usedKb / totalKb) * 100)
-    })
+    }
+
+    // Deduplicate Linux bind mounts pointing to the same local /dev/* block device
+    if (!isMac && filesystem.startsWith('/dev/')) {
+      const existingIdx = devIndexMap.get(filesystem)
+      if (existingIdx !== undefined) {
+        if (isPreferredMount(normalizedMount, disks[existingIdx].mount)) {
+          seenMounts.delete(disks[existingIdx].mount)
+          seenMounts.add(normalizedMount)
+          disks[existingIdx] = entry
+        }
+        continue
+      }
+      devIndexMap.set(filesystem, disks.length)
+    }
+
+    seenMounts.add(normalizedMount)
+    disks.push(entry)
   }
   return disks
 }

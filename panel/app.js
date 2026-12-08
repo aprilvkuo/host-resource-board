@@ -795,7 +795,7 @@
         </div>
         <div class="footer-meta">
           <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
-          <span class="mono">Host Resource Board v0.2.0</span>
+          <span class="mono">Host Resource Board v0.2.1</span>
         </div>
       </div>
     `
