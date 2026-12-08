@@ -10,7 +10,7 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
   - macOS (Apple Silicon & Intel): CPU user/sys/idle %, cores, Load Avg, Unified Memory (Wired / Compressed / Free), `memory_pressure`, Swap usage, Apple Silicon GPU (`ioreg IOAccelerator` Device/Renderer/Tiler % & unified GPU memory), Top CPU/Memory processes, and disk usage.
 - **Single-Roundtrip SSH Remote Probe**:
   - Auto-detects remote OS (`uname -s`): supports both **Linux + NVIDIA (`nvidia-smi`)** and **remote macOS** hosts.
-  - Real-time CPU % via dual `/proc/stat` sampling, Load Avg anomaly detection, RAM/Cache/Swap, safe block-filesystem `df` (avoids hanging on stale NFS/FUSE mounts), and per-GPU utilization, VRAM, temperature, power, status badges (`满载计算` / `轻载` / `常驻待机` / `完全空闲`), plus PID/user/command process attribution.
+  - Real-time CPU % via dual `/proc/stat` sampling, Load Avg anomaly detection, RAM/Cache/Swap, safe block-filesystem `df` (avoids hanging on stale NFS/FUSE mounts), and per-GPU compute utilization, memory controller utilization (`utilization.memory`), VRAM, temperature, power/TDP %, **5-tier shared-scheduling GPU states** (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) with rolling low-compute duration tracking, plus PID/user/command process attribution.
   - Supports `primary|fallback` SSH routing (e.g. `gpu3_ali|gpu3`) and per-host fault isolation.
 - **Interactive Orca Sidebar Panel (`Host Resources`)**:
   - Native Orca light/dark theme adaptation (`--orca-*` variables).
@@ -19,7 +19,19 @@ A standalone Orca sidebar & status bar plugin for live, zero-`sudo` multi-host r
   - Collapsible Top CPU/Memory processes & disk usage (preserves expanded state across live refreshes).
   - Manual refresh, auto-refresh pause/resume, and automatic polling pause on `visibilitychange`.
 - **Live Status Bar Item**:
-  - Compact real-time summary (e.g. `Mac 24% · gpu3 7/8 GPU`) with warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
+  - Compact real-time shared-scheduling summary (e.g. `Mac 24% · gpu3 1空+4共享/8`) with warning/danger tone on tight memory, high load, full disk, hot GPU, or offline host. Click to open the sidebar panel.
+
+## 5-Tier GPU Status Model (Shared-Scheduling View)
+
+NVIDIA GPUs are classified across **compute utilization (`utilization.gpu`), memory-bandwidth utilization (`utilization.memory`), VRAM ratio, power/TDP ratio, temperature, active processes, and rolling low-compute history** so parallel workloads can safely spot shareable capacity:
+
+| State Key | Display Label | Meaning | Color |
+| --- | --- | --- | --- |
+| `idle` | **完全空闲** | No compute process, negligible VRAM (<2% & <512 MiB) and util <5% | Green |
+| `inefficient` | **低效占卡** | Occupied (process or VRAM) with persistently low compute, memory bandwidth, and power | Amber |
+| `shareable` | **活跃计算 · 可尝试共享** | Actively computing while retaining substantial VRAM, power, or memory-bandwidth headroom | Sky / Cyan |
+| `high_load` | **高负载计算** | High memory bandwidth, high power + compute, or high VRAM + active compute | Orange |
+| `saturated` | **资源饱和** | Critical resource near bottleneck (VRAM ≥88% or ≥85%+high util, TDP ≥90%+high util, compute+memUtil dual saturation, or thermal throttling) | Red |
 
 ## Minimal Permissions
 
@@ -69,6 +81,16 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 - `Host Resource Board: Open Panel` (`host-resource-board.open`)
 - `Host Resource Board: Refresh All Hosts` (`host-resource-board.refresh`)
+
+## Changelog
+
+### v0.2.0
+- Upgraded NVIDIA GPU classification to a 5-tier shared-scheduling model (`完全空闲` / `低效占卡` / `活跃计算 · 可尝试共享` / `高负载计算` / `资源饱和`) using compute util, memory-controller util (`utilization.memory`), VRAM %, power/TDP %, temperature, and per-GPU rolling low-compute duration tracking.
+- Added concise per-GPU headroom/bottleneck diagnosis (`statusReason`) and memory-bandwidth visualization across GPU Card Matrix and Detail Table views.
+- Updated Overview KPIs, GPU toolbar summary pills, bottom status bar (`1空+4共享/8`), and footer legend for instant shared-scheduling visibility while keeping permissions strictly unchanged (`settings:own`).
+
+### v0.1.0
+- Initial standalone release with zero-`sudo` local macOS/Linux probe, SSH `primary|fallback` remote probe, sidebar panel, and live status bar summary.
 
 ## License
 

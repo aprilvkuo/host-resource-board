@@ -1,3 +1,11 @@
+import {
+  classifyNvidiaGpu,
+  computePowerPct,
+  countNvidiaGpuStates,
+  formatGpuDistribution,
+  GPU_STATE_LABELS,
+  GpuHistoryTracker
+} from './gpu-state'
 import type {
   AppleGpuMetrics,
   BoardSnapshot,
@@ -8,11 +16,19 @@ import type {
   HostSnapshot,
   MemoryMetrics,
   NvidiaGpuMetrics,
-  NvidiaGpuState,
   ProcessInfo,
   RemoteHostSpec,
   StatusBarSummary
 } from './types'
+
+export {
+  classifyNvidiaGpu,
+  computePowerPct,
+  countNvidiaGpuStates,
+  formatGpuDistribution,
+  GPU_STATE_LABELS,
+  GpuHistoryTracker
+}
 
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._:@-]+$/
 
@@ -167,16 +183,6 @@ export function friendlyMacModel(hwModel: string, cpuBrand: string, hostname: st
     return `${family} (${chipMatch[1]})`
   }
   return family
-}
-
-export function classifyNvidiaGpu(
-  utilPct: number,
-  usedMiB: number
-): { state: NvidiaGpuState; label: string } {
-  if (utilPct >= 50) return { state: 'hot', label: '满载计算' }
-  if (utilPct >= 10) return { state: 'light', label: '轻载' }
-  if (usedMiB > 0) return { state: 'hold', label: '常驻待机' }
-  return { state: 'free', label: '完全空闲' }
 }
 
 export function splitSections(raw: string): Record<string, string> {
@@ -639,8 +645,20 @@ export function parseLinuxProbeOutput(
     const powerW = Number(cols[8]) || 0
     const powerLimitW = Number(cols[9]) || 0
     const memPct = round1((usedMiB / totalMiB) * 100)
-    const { state, label } = classifyNvidiaGpu(utilPct, usedMiB)
+    const powerPct = computePowerPct(powerW, powerLimitW)
     const processes = (procsByUuid.get(uuid) || []).sort((a, b) => b.usedMiB - a.usedMiB)
+    const { state, label, reason } = classifyNvidiaGpu({
+      utilPct,
+      memUtilPct,
+      usedMiB,
+      totalMiB,
+      memPct,
+      powerW,
+      powerLimitW,
+      powerPct,
+      tempC,
+      processCount: processes.length
+    })
 
     nvidiaGpus.push({
       index,
@@ -654,8 +672,10 @@ export function parseLinuxProbeOutput(
       tempC,
       powerW: round1(powerW),
       powerLimitW: round1(powerLimitW),
+      powerPct,
       state,
       stateLabel: label,
+      statusReason: reason,
       processes,
       processSummary: summarizeGpuProcesses(processes)
     })
@@ -834,13 +854,29 @@ export function buildStatusBarSummary(
     }
 
     if (host.nvidiaGpus && host.nvidiaGpus.length > 0) {
-      const total = host.nvidiaGpus.length
-      const active = host.nvidiaGpus.filter((g) => g.state !== 'free').length
-      const hot = host.nvidiaGpus.filter((g) => g.state === 'hot').length
-      parts.push(`${tag} ${active}/${total} GPU`)
+      const counts = countNvidiaGpuStates(host.nvidiaGpus)
+      const { total, idle, shareable, inefficient, highLoad, saturated, schedulable } = counts
+      let gpuTag = ''
+      if (idle > 0 && shareable > 0) {
+        gpuTag = `${tag} ${idle}空+${shareable}共享/${total}`
+      } else if (idle > 0) {
+        gpuTag = `${tag} ${idle}空/${total} GPU`
+      } else if (shareable > 0) {
+        gpuTag = `${tag} ${shareable}共享/${total} GPU`
+      } else if (inefficient > 0) {
+        gpuTag = `${tag} ${inefficient}低效/${total} GPU`
+      } else if (saturated === total) {
+        gpuTag = `${tag} ${total}/${total} 饱和`
+      } else {
+        gpuTag = `${tag} ${highLoad}高+${saturated}饱/${total}`
+      }
+      parts.push(gpuTag)
       const cpuStr = host.cpu ? `CPU ${host.cpu.usagePct.toFixed(0)}%` : ''
       const memStr = host.memory ? `RAM ${host.memory.usedPct.toFixed(0)}%` : ''
-      tooltipLines.push(`${host.label}: ${cpuStr} · ${memStr} · ${active}/${total} GPU 占用 (${hot} 满载)`)
+      const distStr = formatGpuDistribution(counts)
+      tooltipLines.push(
+        `${host.label}: ${cpuStr} · ${memStr} · ${distStr} (可调度 ${schedulable}/${total})`
+      )
     } else {
       const cpuPct = host.cpu ? `${Math.round(host.cpu.usagePct)}%` : '--'
       parts.push(`${tag} ${cpuPct}`)

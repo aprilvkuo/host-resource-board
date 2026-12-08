@@ -1,7 +1,7 @@
 import { access } from 'node:fs/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
-import { buildStatusBarSummary, clampNumber } from './parsers'
+import { buildStatusBarSummary, clampNumber, GpuHistoryTracker } from './parsers'
 import {
   buildExecEnv,
   collectBoardSnapshot,
@@ -104,6 +104,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let bootTimer: ReturnType<typeof setTimeout> | null = null
   let currentPollMs = DEFAULT_SETTINGS.refreshIntervalSec * 1000
+  const gpuHistory = new GpuHistoryTracker()
 
   const log = (msg: string) => {
     try {
@@ -165,7 +166,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
     let run: Promise<BoardSnapshot> | null = null
     run = (async () => {
       try {
-        const snapshot = toStrictJson(await collectBoardSnapshot(settings, runner, now, deps.platform))
+        const rawSnapshot = await collectBoardSnapshot(settings, runner, now, deps.platform)
+        gpuHistory.applyToSnapshot(rawSnapshot)
+        const snapshot = toStrictJson(rawSnapshot)
         if (!disposed) {
           lastSnapshot = snapshot
           lastSettingsKey = nextSettingsKey
@@ -283,6 +286,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
 
   const cleanup = () => {
     disposed = true
+    gpuHistory.clear()
     if (bootTimer) {
       clearTimeout(bootTimer)
       bootTimer = null

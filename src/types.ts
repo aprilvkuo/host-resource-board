@@ -49,7 +49,22 @@ export interface AppleGpuMetrics {
   allocBytes: number
 }
 
-export type NvidiaGpuState = 'hot' | 'light' | 'hold' | 'free'
+export type NvidiaGpuState =
+  | 'idle'
+  | 'inefficient'
+  | 'shareable'
+  | 'high_load'
+  | 'saturated'
+
+export interface NvidiaGpuStateCounts {
+  total: number
+  idle: number
+  inefficient: number
+  shareable: number
+  highLoad: number
+  saturated: number
+  schedulable: number
+}
 
 export interface GpuProcessInfo {
   pid: number
@@ -71,8 +86,11 @@ export interface NvidiaGpuMetrics {
   tempC: number
   powerW: number
   powerLimitW: number
+  powerPct: number
   state: NvidiaGpuState
   stateLabel: string
+  statusReason: string
+  lowComputeDurationSec?: number
   processes: GpuProcessInfo[]
   processSummary: string
 }

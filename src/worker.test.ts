@@ -67,6 +67,11 @@ GPU-1, 5001, /usr/bin/python3, 40960
 5001 alice 120.0 5.0 500000 python3
 `
 
+const MOCK_LINUX_LOW_COMPUTE_OUT = MOCK_LINUX_OUT.replace(
+  '0, GPU-1, NVIDIA A100-SXM4-80GB, 85, 50, 40960, 81920, 62, 280.0, 400.0',
+  '0, GPU-1, NVIDIA A100-SXM4-80GB, 1, 0, 40960, 81920, 36, 72.0, 400.0'
+)
+
 test('worker handles resources.snapshot, resources.settings, refresh command, and updates status bar', async () => {
   let cleanup: (() => void) | null = null
   const host = mockHost({
@@ -111,6 +116,8 @@ test('worker handles resources.snapshot, resources.settings, refresh command, an
   assert.equal(snap.hosts[0].online, true)
   assert.equal(snap.hosts[1].label, 'gpu3')
   assert.equal(snap.hosts[1].nvidiaGpus?.length, 2)
+  assert.equal(snap.hosts[1].nvidiaGpus?.[0].state, 'high_load')
+  assert.equal(snap.hosts[1].nvidiaGpus?.[1].state, 'idle')
 
   const sbCalls = worker.host.callsOf('statusBar.update')
   assert.equal(sbCalls.length, 1)
@@ -121,6 +128,65 @@ test('worker handles resources.snapshot, resources.settings, refresh command, an
 
   const openMsg = await worker.command(OPEN_COMMAND_ID)
   assert.equal(openMsg, 'Opened Host Resource Board panel.')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker maintains per-GPU rolling history to track sustained inefficient duration across polls', async () => {
+  let cleanup: (() => void) | null = null
+  let currentNow = 1796100000000
+  let linuxOutput = MOCK_LINUX_LOW_COMPUTE_OUT
+
+  const host = mockHost({
+    capabilities: ['settings:own'],
+    settings: {
+      remoteHosts: 'gpu3_ali|gpu3',
+      refreshIntervalSec: 15,
+      sshTimeoutSec: 5,
+      localHostLabel: '',
+      showStatusBar: true
+    }
+  })
+
+  const mockMain = {
+    default(orca: OrcaWorkerApi) {
+      cleanup = activateWithDeps(orca, {
+        platform: 'darwin',
+        disableBackgroundPolling: true,
+        now: () => currentNow,
+        runner: async (bin) => {
+          if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
+          return { stdout: linuxOutput, stderr: '' }
+        }
+      })
+    },
+    deactivate() {
+      cleanup?.()
+    }
+  }
+
+  const worker = await mountWorker(mockMain, { host })
+
+  const snap1 = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
+  const gpu0First = snap1.hosts[1].nvidiaGpus![0]
+  assert.equal(gpu0First.state, 'inefficient')
+  assert.ok(gpu0First.statusReason.includes('几乎无计算'))
+
+  currentNow += 240_000 // +4 minutes
+  const snap2 = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
+  const gpu0Second = snap2.hosts[1].nvidiaGpus![0]
+  assert.equal(gpu0Second.state, 'inefficient')
+  assert.equal(gpu0Second.lowComputeDurationSec, 240)
+  assert.ok(gpu0Second.statusReason.includes('低效占卡 4m'))
+
+  // Ramp up to active high_load -> resets low-compute tracking
+  currentNow += 60_000
+  linuxOutput = MOCK_LINUX_OUT
+  const snap3 = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
+  const gpu0Third = snap3.hosts[1].nvidiaGpus![0]
+  assert.equal(gpu0Third.state, 'high_load')
+  assert.equal(gpu0Third.lowComputeDurationSec, undefined)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

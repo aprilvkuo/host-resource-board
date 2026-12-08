@@ -76,17 +76,58 @@
   }
 
   function gpuBadgeClass(stateName) {
-    if (stateName === 'hot') return 'badge-hot'
-    if (stateName === 'light') return 'badge-light'
-    if (stateName === 'hold') return 'badge-hold'
-    return 'badge-free'
+    if (stateName === 'saturated') return 'badge-saturated'
+    if (stateName === 'high_load') return 'badge-high-load'
+    if (stateName === 'shareable') return 'badge-shareable'
+    if (stateName === 'inefficient') return 'badge-inefficient'
+    return 'badge-idle'
+  }
+
+  function gpuDotClass(stateName) {
+    if (stateName === 'saturated') return 'dot-saturated'
+    if (stateName === 'high_load') return 'dot-high-load'
+    if (stateName === 'shareable') return 'dot-shareable'
+    if (stateName === 'inefficient') return 'dot-inefficient'
+    return 'dot-idle'
   }
 
   function gpuBarClass(stateName) {
-    if (stateName === 'hot') return 'c5'
-    if (stateName === 'light') return 'c1'
-    if (stateName === 'hold') return 'c3'
-    return 'c2'
+    if (stateName === 'saturated') return 'c-saturated'
+    if (stateName === 'high_load') return 'c-high-load'
+    if (stateName === 'shareable') return 'c-shareable'
+    if (stateName === 'inefficient') return 'c-inefficient'
+    return 'c-idle'
+  }
+
+  function countGpuStates(gpus) {
+    const counts = {
+      total: gpus.length,
+      idle: 0,
+      inefficient: 0,
+      shareable: 0,
+      highLoad: 0,
+      saturated: 0,
+      schedulable: 0
+    }
+    for (const g of gpus) {
+      if (g.state === 'idle') counts.idle++
+      else if (g.state === 'inefficient') counts.inefficient++
+      else if (g.state === 'shareable') counts.shareable++
+      else if (g.state === 'high_load') counts.highLoad++
+      else if (g.state === 'saturated') counts.saturated++
+    }
+    counts.schedulable = counts.idle + counts.shareable
+    return counts
+  }
+
+  function formatGpuDist(counts) {
+    const parts = []
+    if (counts.idle > 0) parts.push(`${counts.idle}空闲`)
+    if (counts.shareable > 0) parts.push(`${counts.shareable}可共享`)
+    if (counts.inefficient > 0) parts.push(`${counts.inefficient}低效`)
+    if (counts.highLoad > 0) parts.push(`${counts.highLoad}高负载`)
+    if (counts.saturated > 0) parts.push(`${counts.saturated}饱和`)
+    return parts.join(' · ') || '无 GPU'
   }
 
   function renderTopbar(snap) {
@@ -179,20 +220,23 @@
         if (h.nvidiaGpus && h.nvidiaGpus.length > 0) {
           const usedMiB = h.nvidiaGpus.reduce((s, g) => s + g.usedMiB, 0)
           const totalMiB = h.nvidiaGpus.reduce((s, g) => s + g.totalMiB, 0)
-          const hot = h.nvidiaGpus.filter((g) => g.state === 'hot').length
-          const light = h.nvidiaGpus.filter((g) => g.state === 'light').length
-          const hold = h.nvidiaGpus.filter((g) => g.state === 'hold').length
-          const free = h.nvidiaGpus.filter((g) => g.state === 'free').length
-          const parts = []
-          if (hot > 0) parts.push(`${hot}满载`)
-          if (light > 0) parts.push(`${light}轻载`)
-          if (hold > 0) parts.push(`${hold}常驻`)
-          parts.push(`${free}空闲`)
+          const counts = countGpuStates(h.nvidiaGpus)
+          const gpuDotCls =
+            counts.idle > 0
+              ? 'dot-idle'
+              : counts.shareable > 0
+                ? 'dot-shareable'
+                : counts.inefficient > 0
+                  ? 'dot-inefficient'
+                  : counts.highLoad > 0
+                    ? 'dot-high-load'
+                    : 'dot-saturated'
+          const kpiTooltip = `可调度 ${counts.schedulable}/${counts.total} (${counts.idle} 完全空闲 + ${counts.shareable} 活跃计算·可尝试共享) · ${counts.inefficient} 低效占卡 · ${counts.highLoad} 高负载计算 · ${counts.saturated} 资源饱和`
           cards.push(`
-            <div class="panel kpi-card">
-              <div class="kpi-label"><span>${escapeHtml(h.label)} ${h.nvidiaGpus.length}×GPU 显存</span><span class="dot dot-info"></span></div>
+            <div class="panel kpi-card" title="${escapeHtml(kpiTooltip)}">
+              <div class="kpi-label"><span>${escapeHtml(h.label)} ${h.nvidiaGpus.length}×GPU 显存</span><span class="dot ${gpuDotCls}"></span></div>
               <div class="kpi-val mono">${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB</div>
-              <div class="kpi-sub">${escapeHtml(parts.join(' · '))}</div>
+              <div class="kpi-sub">${escapeHtml(formatGpuDist(counts))}</div>
             </div>
           `)
         }
@@ -459,12 +503,40 @@
       const totalPower = gpus.reduce((s, g) => s + g.powerW, 0)
       const totalLimit = gpus.reduce((s, g) => s + g.powerLimitW, 0)
       const modelName = gpus[0].name.replace(/^NVIDIA\s+/i, '')
+      const counts = countGpuStates(gpus)
+
+      const distPills = [
+        `<span class="badge mono" title="完全空闲 + 活跃计算·可尝试共享">可调度 ${counts.schedulable}/${counts.total}</span>`
+      ]
+      if (counts.idle > 0) {
+        distPills.push(`<span class="badge badge-idle"><span class="dot dot-idle"></span>${counts.idle} 完全空闲</span>`)
+      }
+      if (counts.shareable > 0) {
+        distPills.push(`<span class="badge badge-shareable"><span class="dot dot-shareable"></span>${counts.shareable} 可尝试共享</span>`)
+      }
+      if (counts.inefficient > 0) {
+        distPills.push(`<span class="badge badge-inefficient"><span class="dot dot-inefficient"></span>${counts.inefficient} 低效占卡</span>`)
+      }
+      if (counts.highLoad > 0) {
+        distPills.push(`<span class="badge badge-high-load"><span class="dot dot-high-load"></span>${counts.highLoad} 高负载</span>`)
+      }
+      if (counts.saturated > 0) {
+        distPills.push(`<span class="badge badge-saturated"><span class="dot dot-saturated"></span>${counts.saturated} 资源饱和</span>`)
+      }
 
       const cardsHtml = gpus
         .map((g) => {
           const badgeCls = gpuBadgeClass(g.state)
-          const memBarCls = gpuBarClass(g.state)
-          const utilBarCls = g.utilPct >= 50 ? 'c5' : g.utilPct >= 10 ? 'c1' : 'c2'
+          const dotCls = gpuDotClass(g.state)
+          const stateBarCls = gpuBarClass(g.state)
+          const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
+          const powerPct =
+            Number.isFinite(g.powerPct) && g.powerPct > 0
+              ? Math.round(g.powerPct)
+              : g.powerLimitW > 0
+                ? Math.round((g.powerW / g.powerLimitW) * 100)
+                : 0
+          const reason = g.statusReason || g.stateLabel
           const procTooltip = g.processes.length
             ? g.processes
                 .map((p) => `[${p.user}] PID ${p.pid} ${p.name} (${(p.usedMiB / 1024).toFixed(1)}G)`)
@@ -474,20 +546,28 @@
             <div class="gpu-card ${escapeHtml(g.state)}">
               <div class="gpu-head">
                 <span class="gpu-id mono">GPU ${g.index}</span>
-                <span class="badge ${badgeCls}">${escapeHtml(g.stateLabel)}</span>
+                <span class="gpu-head-meta mono ${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</span>
+              </div>
+              <div class="gpu-state-row">
+                <span class="badge gpu-state-badge ${badgeCls}" title="${escapeHtml(reason)}"><span class="dot ${dotCls}"></span>${escapeHtml(g.stateLabel)}</span>
               </div>
               <div>
-                <div class="bar-meta"><span>算力 Util</span><span class="mono">${g.utilPct}%</span></div>
-                <div class="bar-track"><div class="bar-fill ${utilBarCls}" style="width:${clampPct(g.utilPct)}%"></div></div>
+                <div class="bar-meta" title="算力 Util ${g.utilPct}% · 访存控制器 Util ${memUtilPct}%">
+                  <span>算力 · 访存</span>
+                  <span class="mono">${g.utilPct}% · ${memUtilPct}%</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill ${stateBarCls}" style="width:${clampPct(g.utilPct)}%"></div></div>
+                <div class="bar-track bar-thin" title="访存控制器利用率 ${memUtilPct}%"><div class="bar-fill c4" style="width:${clampPct(memUtilPct)}%"></div></div>
               </div>
               <div>
                 <div class="bar-meta"><span>显存</span><span class="mono">${fmtMiBToGB(g.usedMiB)}/${(g.totalMiB / 1024).toFixed(0)}G (${g.memPct.toFixed(0)}%)</span></div>
-                <div class="bar-track"><div class="bar-fill ${memBarCls}" style="width:${clampPct(g.memPct)}%"></div></div>
+                <div class="bar-track"><div class="bar-fill ${stateBarCls}" style="width:${clampPct(g.memPct)}%"></div></div>
               </div>
               <div class="gpu-stats mono">
-                <span class="${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</span>
-                <span>${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W</span>
+                <span>功耗 ${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W</span>
+                <span>${g.powerLimitW > 0 ? `${powerPct}%` : '--'}</span>
               </div>
+              <div class="gpu-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
               <div class="gpu-proc" title="${escapeHtml(procTooltip)}">${escapeHtml(g.processSummary)}</div>
             </div>
           `
@@ -497,15 +577,29 @@
       const tableRows = gpus
         .map((g) => {
           const badgeCls = gpuBadgeClass(g.state)
+          const dotCls = gpuDotClass(g.state)
+          const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
+          const powerPct =
+            Number.isFinite(g.powerPct) && g.powerPct > 0
+              ? Math.round(g.powerPct)
+              : g.powerLimitW > 0
+                ? Math.round((g.powerW / g.powerLimitW) * 100)
+                : 0
+          const reason = g.statusReason || ''
           return `
             <tr>
               <td class="mono" style="font-weight:650;">GPU ${g.index}</td>
-              <td><span class="badge ${badgeCls}">${escapeHtml(g.stateLabel)}</span></td>
-              <td class="right mono">${g.utilPct}%</td>
-              <td class="right mono">${fmtMiBToGB(g.usedMiB)} / ${(g.totalMiB / 1024).toFixed(0)} GB (${g.memPct.toFixed(0)}%)</td>
+              <td>
+                <span class="badge ${badgeCls}" title="${escapeHtml(reason)}"><span class="dot ${dotCls}"></span>${escapeHtml(g.stateLabel)}</span>
+              </td>
+              <td class="right mono" title="算力 ${g.utilPct}% · 访存 ${memUtilPct}%">${g.utilPct}% / ${memUtilPct}%</td>
+              <td class="right mono">${fmtMiBToGB(g.usedMiB)} / ${(g.totalMiB / 1024).toFixed(0)}G (${g.memPct.toFixed(0)}%)</td>
               <td class="right mono ${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</td>
-              <td class="right mono">${Math.round(g.powerW)} / ${Math.round(g.powerLimitW)}W</td>
-              <td class="proc-cell">${escapeHtml(g.processSummary)}</td>
+              <td class="right mono">${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W${g.powerLimitW > 0 ? ` (${powerPct}%)` : ''}</td>
+              <td class="proc-cell">
+                <div>${escapeHtml(g.processSummary)}</div>
+                ${reason ? `<div class="table-reason">${escapeHtml(reason)}</div>` : ''}
+              </td>
             </tr>
           `
         })
@@ -523,6 +617,7 @@
             <button class="tab-btn ${mode === 'table' ? 'active' : ''}" data-gpu-host="${escapeHtml(host.id)}" data-gpu-mode="table">明细表格</button>
           </div>
         </div>
+        <div class="gpu-dist-pills">${distPills.join('')}</div>
         ${
           mode === 'cards'
             ? `<div class="gpu-grid">${cardsHtml}</div>`
@@ -532,11 +627,11 @@
                     <tr>
                       <th>GPU</th>
                       <th>状态</th>
-                      <th class="right">算力</th>
+                      <th class="right">算力 / 访存</th>
                       <th class="right">显存占用</th>
                       <th class="right">温度</th>
                       <th class="right">功耗</th>
-                      <th>主要进程</th>
+                      <th>主要进程 &amp; 判定依据</th>
                     </tr>
                   </thead>
                   <tbody>${tableRows}</tbody>
@@ -691,8 +786,17 @@
       ${renderAlerts(visibleAlerts)}
       ${hostSections}
       <div class="footer-note">
-        <span>口径：满载(≥50%) · 轻载(10-49%) · 常驻待机(有显存) · 空闲(0)</span>
-        <span class="mono">Host Resource Board</span>
+        <div class="footer-legend">
+          <span class="legend-item"><span class="dot dot-idle"></span><strong>完全空闲</strong>(无任务)</span>
+          <span class="legend-item"><span class="dot dot-inefficient"></span><strong>低效占卡</strong>(占卡低算力)</span>
+          <span class="legend-item"><span class="dot dot-shareable"></span><strong>活跃计算 · 可尝试共享</strong>(活跃有余量)</span>
+          <span class="legend-item"><span class="dot dot-high-load"></span><strong>高负载计算</strong>(算力/访存繁忙)</span>
+          <span class="legend-item"><span class="dot dot-saturated"></span><strong>资源饱和</strong>(接近瓶颈)</span>
+        </div>
+        <div class="footer-meta">
+          <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
+          <span class="mono">Host Resource Board v0.2.0</span>
+        </div>
       </div>
     `
   }
