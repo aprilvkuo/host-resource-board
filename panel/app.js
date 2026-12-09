@@ -7,9 +7,11 @@
     snapshot: null,
     loading: false,
     error: null,
-    selectedView: 'all', // 'all' | host.id
-    gpuViewModes: Object.create(null), // host.id -> 'cards' | 'table'
+    expandedHosts: Object.create(null), // host.id -> boolean
     openDetails: Object.create(null), // detailKey -> boolean
+    filterOpen: false,
+    filterMode: 'all', // 'all' | 'schedulable' | 'alert' | 'gpu'
+    sortMode: 'default', // 'default' | 'idle' | 'vram'
     paused: false,
     watchdogTimer: null,
     lastRenderSig: ''
@@ -24,6 +26,14 @@
       .replace(/'/g, '&#39;')
   }
 
+  function clampPct(n) {
+    return Math.max(0, Math.min(100, Number(n) || 0))
+  }
+
+  function widthClass(pct) {
+    return 'w-' + Math.round(clampPct(pct))
+  }
+
   function fmtGiB(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 GB'
     const gib = bytes / 1073741824
@@ -34,18 +44,25 @@
     return Math.round(bytes / 1048576) + ' MB'
   }
 
-  function fmtGiBPair(usedBytes, totalBytes) {
-    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return '--'
-    const u = usedBytes / 1073741824
-    const t = totalBytes / 1073741824
-    if (t >= 1024) return `${u.toFixed(0)} GB / ${(t / 1024).toFixed(1)} TB`
-    const uStr = u >= 10 ? u.toFixed(1).replace(/\.0$/, '') : u.toFixed(2)
-    const tStr = t >= 10 ? t.toFixed(0) : t.toFixed(1)
-    return `${uStr} / ${tStr} GB`
+  function fmtCompactGiB(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0.0'
+    const gib = bytes / 1073741824
+    if (gib >= 100) return gib.toFixed(0)
+    return gib.toFixed(1)
   }
 
-  function fmtMiBToGB(mib) {
-    return (mib / 1024).toFixed(1)
+  function fmtCompactTotalGiB(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0'
+    const gib = bytes / 1073741824
+    if (gib >= 10) return Math.round(gib).toString()
+    return gib.toFixed(1)
+  }
+
+  function fmtVramPair(usedMiB, totalMiB) {
+    const u = (Number(usedMiB) || 0) / 1024
+    const t = Math.round((Number(totalMiB) || 0) / 1024)
+    const uStr = u >= 100 ? u.toFixed(0) : u.toFixed(1)
+    return `${uStr}/${t}G`
   }
 
   function fmtUptime(sec) {
@@ -65,39 +82,20 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
   }
 
-  function hostSeverity(host) {
-    if (!host.online) return 'danger'
-    if (host.alerts && host.alerts.some((a) => a.severity === 'danger')) return 'danger'
-    if (host.alerts && host.alerts.some((a) => a.severity === 'warn')) return 'warn'
-    return 'ok'
+  function gpuSegClass(stateName) {
+    if (stateName === 'saturated') return 'seg-saturated'
+    if (stateName === 'high_load') return 'seg-high-load'
+    if (stateName === 'shareable') return 'seg-shareable'
+    if (stateName === 'inefficient') return 'seg-inefficient'
+    return 'seg-idle'
   }
 
-  function clampPct(n) {
-    return Math.max(0, Math.min(100, Number(n) || 0))
-  }
-
-  function gpuBadgeClass(stateName) {
-    if (stateName === 'saturated') return 'badge-saturated'
-    if (stateName === 'high_load') return 'badge-high-load'
-    if (stateName === 'shareable') return 'badge-shareable'
-    if (stateName === 'inefficient') return 'badge-inefficient'
-    return 'badge-idle'
-  }
-
-  function gpuDotClass(stateName) {
-    if (stateName === 'saturated') return 'dot-saturated'
-    if (stateName === 'high_load') return 'dot-high-load'
-    if (stateName === 'shareable') return 'dot-shareable'
-    if (stateName === 'inefficient') return 'dot-inefficient'
-    return 'dot-idle'
-  }
-
-  function gpuBarClass(stateName) {
-    if (stateName === 'saturated') return 'c-saturated'
-    if (stateName === 'high_load') return 'c-high-load'
-    if (stateName === 'shareable') return 'c-shareable'
-    if (stateName === 'inefficient') return 'c-inefficient'
-    return 'c-idle'
+  function gpuSqClass(stateName) {
+    if (stateName === 'saturated') return 'sq-saturated'
+    if (stateName === 'high_load') return 'sq-high-load'
+    if (stateName === 'shareable') return 'sq-shareable'
+    if (stateName === 'inefficient') return 'sq-inefficient'
+    return 'sq-idle'
   }
 
   function countGpuStates(gpus) {
@@ -123,11 +121,11 @@
 
   function formatGpuDist(counts) {
     const parts = []
-    if (counts.idle > 0) parts.push(`${counts.idle}空闲`)
-    if (counts.shareable > 0) parts.push(`${counts.shareable}可共享`)
-    if (counts.inefficient > 0) parts.push(`${counts.inefficient}低效`)
-    if (counts.highLoad > 0) parts.push(`${counts.highLoad}高负载`)
-    if (counts.saturated > 0) parts.push(`${counts.saturated}饱和`)
+    if (counts.idle > 0) parts.push(`${counts.idle} 空闲`)
+    if (counts.shareable > 0) parts.push(`${counts.shareable} 可共享`)
+    if (counts.inefficient > 0) parts.push(`${counts.inefficient} 低效占卡`)
+    if (counts.highLoad > 0) parts.push(`${counts.highLoad} 高载`)
+    if (counts.saturated > 0) parts.push(`${counts.saturated} 饱和`)
     return parts.join(' · ') || '无 GPU'
   }
 
@@ -142,763 +140,671 @@
     return m ? m[1].replace(/\s+/g, ' ') : clean.split(/[\s-]+/)[0] || 'GPU'
   }
 
-  function renderTopbar(snap) {
-    const hosts = snap.hosts || []
-    const intervalSec = snap.refreshIntervalSec || 15
-    const subtitle = `更新 ${fmtTime(snap.collectedAt)} · ${hosts.filter((h) => h.online).length}/${hosts.length} 台在线`
-    const overviewLabel = hosts.length >= 3 ? '多机总览' : hosts.length === 2 ? '双机总览' : '总览'
+  function parseHostDisplay(host, allHosts) {
+    const gpus = host.nvidiaGpus || []
+    if (host.isLocal && host.platform === 'macos') {
+      const rawLabel = String(host.label || 'Mac').trim()
+      const parenMatch = rawLabel.match(/^(.+?)\s*\(([^)]+)\)$/)
+      const name = parenMatch ? parenMatch[1].trim() : rawLabel
+      let chip = parenMatch ? parenMatch[2].trim() : ''
+      if (!chip) {
+        const modelStr = (host.appleGpu && host.appleGpu.model) || (host.cpu && host.cpu.model) || ''
+        const m = modelStr.match(/Apple\s+(M\d+(?:\s+(?:Pro|Max|Ultra))?)/i)
+        if (m) chip = m[1]
+      }
+      const spec = chip ? `${chip} · 本地` : '本地'
+      return { name, spec }
+    }
 
-    const compactTabs = hosts.length >= 4
-    const tabsHtml = [
-      `<button class="tab-btn ${state.selectedView === 'all' ? 'active' : ''}" data-morph-key="tab:all" data-view="all">${overviewLabel}</button>`
-    ]
-    for (const h of hosts) {
-      const sev = hostSeverity(h)
-      const dotCls = sev === 'danger' ? 'dot-danger' : sev === 'warn' ? 'dot-warn' : 'dot-ok'
-      const gpuSuffix =
-        h.nvidiaGpus && h.nvidiaGpus.length > 0
-          ? compactTabs
-            ? ` (${h.nvidiaGpus.length})`
-            : ` (${h.nvidiaGpus.length}GPU)`
-          : ''
-      tabsHtml.push(
-        `<button class="tab-btn ${state.selectedView === h.id ? 'active' : ''}" data-morph-key="tab:${escapeHtml(h.id)}" data-view="${escapeHtml(h.id)}"><span class="dot ${dotCls}"></span>${escapeHtml(h.label)}${escapeHtml(gpuSuffix)}</button>`
+    if (gpus.length > 0) {
+      const hasJumpPeers = allHosts.some(
+        (h) => h.id !== host.id && typeof h.connectedVia === 'string' && h.connectedVia.includes('→')
       )
+      const isHub =
+        !host.isLocal &&
+        typeof host.connectedVia === 'string' &&
+        !host.connectedVia.includes('→') &&
+        hasJumpPeers
+      const spec = `${gpus.length}×${shortGpuModel(gpus[0].name)}${isHub ? ' · Hub' : ''}`
+      return { name: host.label, spec }
     }
 
+    if (!host.online) {
+      return { name: host.label, spec: '离线' }
+    }
+
+    if (host.isLocal) {
+      return { name: host.label, spec: host.cpu ? `${host.cpu.cores}C · 本地` : '本地' }
+    }
+
+    return { name: host.label, spec: host.cpu ? `${host.cpu.cores}C` : host.platform }
+  }
+
+  function hostVramPct(host) {
+    const gpus = host.nvidiaGpus || []
+    if (gpus.length > 0) {
+      const used = gpus.reduce((s, g) => s + (g.usedMiB || 0), 0)
+      const cap = gpus.reduce((s, g) => s + (g.totalMiB || 0), 0)
+      return cap > 0 ? Math.round((used / cap) * 100) : 0
+    }
+    return host.memory ? Math.round(host.memory.usedPct || 0) : 0
+  }
+
+  function hasHostAlert(host) {
+    if (!host.online) return true
+    if (host.alerts && host.alerts.length > 0) return true
+    const gpus = host.nvidiaGpus || []
+    return gpus.some((g) => g.state === 'saturated' || g.state === 'high_load')
+  }
+
+  function orderAndFilterHosts(hosts) {
+    // Default order: remote/GPU nodes first (preserving configured order), local non-GPU host last
+    const indexed = hosts.map((host, idx) => ({ host, idx }))
+    let filtered = indexed
+
+    if (state.filterMode === 'schedulable') {
+      filtered = indexed.filter(({ host }) => {
+        if (!host.online || !host.nvidiaGpus || host.nvidiaGpus.length === 0) return false
+        const c = countGpuStates(host.nvidiaGpus)
+        return c.schedulable > 0
+      })
+    } else if (state.filterMode === 'alert') {
+      filtered = indexed.filter(({ host }) => hasHostAlert(host))
+    } else if (state.filterMode === 'gpu') {
+      filtered = indexed.filter(({ host }) => !host.isLocal || (host.nvidiaGpus && host.nvidiaGpus.length > 0))
+    }
+
+    if (state.sortMode === 'default') {
+      filtered.sort((a, b) => {
+        const aLocalNonGpu = a.host.isLocal && !(a.host.nvidiaGpus && a.host.nvidiaGpus.length > 0) ? 1 : 0
+        const bLocalNonGpu = b.host.isLocal && !(b.host.nvidiaGpus && b.host.nvidiaGpus.length > 0) ? 1 : 0
+        if (aLocalNonGpu !== bLocalNonGpu) return aLocalNonGpu - bLocalNonGpu
+        return a.idx - b.idx
+      })
+    } else if (state.sortMode === 'idle') {
+      filtered.sort((a, b) => {
+        const ac = countGpuStates(a.host.nvidiaGpus || [])
+        const bc = countGpuStates(b.host.nvidiaGpus || [])
+        if (bc.idle !== ac.idle) return bc.idle - ac.idle
+        if (bc.schedulable !== ac.schedulable) return bc.schedulable - ac.schedulable
+        return a.idx - b.idx
+      })
+    } else if (state.sortMode === 'vram') {
+      filtered.sort((a, b) => {
+        const diff = hostVramPct(b.host) - hostVramPct(a.host)
+        if (diff !== 0) return diff
+        return a.idx - b.idx
+      })
+    }
+
+    return filtered.map((x) => x.host)
+  }
+
+  function computeHeaderLatency(hosts) {
+    const remoteOnline = hosts.filter((h) => !h.isLocal && h.online && Number.isFinite(h.durationMs))
+    if (remoteOnline.length > 0) {
+      return Math.max(...remoteOnline.map((h) => Math.round(h.durationMs)))
+    }
+    const online = hosts.filter((h) => h.online && Number.isFinite(h.durationMs))
+    if (online.length > 0) {
+      return Math.max(...online.map((h) => Math.round(h.durationMs)))
+    }
+    return 0
+  }
+
+  function isUsingA2Cache(hosts) {
+    return hosts.some(
+      (h) => h.online && typeof h.connectedVia === 'string' && h.connectedVia.includes('· cache')
+    )
+  }
+
+  function hasActiveFilter() {
+    return state.filterMode !== 'all' || state.sortMode !== 'default' || state.paused
+  }
+
+  function renderTopbar(snap, hosts) {
+    const offlineCount = hosts.filter((h) => !h.online).length
+    const dotCls = state.paused
+      ? 'paused'
+      : offlineCount === hosts.length && hosts.length > 0
+        ? 'danger'
+        : offlineCount > 0
+          ? 'warn'
+          : ''
+    const latencyMs = computeHeaderLatency(hosts)
+    const a2 = isUsingA2Cache(hosts)
+    const latencyHtml =
+      latencyMs > 0
+        ? `${latencyMs}ms${a2 ? '<span class="sep-dot">·</span>A2' : ''}`
+        : a2
+          ? 'A2'
+          : '--'
+    const filterActive = state.filterOpen || hasActiveFilter()
+
     return `
-      <div class="topbar" data-morph-key="topbar">
-        <div class="topbar-row">
-          <div class="title-wrap">
-            <h1>Host Resources</h1>
-            <div class="subtitle mono">${escapeHtml(subtitle)}</div>
-          </div>
-          <div class="controls">
-            <button class="ctrl-btn ${state.paused ? 'paused' : ''}" data-action="toggle-pause" title="${state.paused ? '点击恢复自动轮询' : '点击暂停自动轮询'}">
-              ${state.paused ? '⏸ 已暂停' : `⏱ ${intervalSec}s`}
-            </button>
-            <button class="ctrl-btn" data-action="refresh" ${state.loading ? 'disabled' : ''} title="立即强制刷新全部主机">
-              <span class="refresh-icon ${state.loading ? 'icon-spin' : ''}">↻</span><span class="refresh-label">${state.loading ? '采集中' : '刷新'}</span>
-            </button>
-          </div>
+      <header class="topbar" data-morph-key="topbar">
+        <div class="topbar-left">
+          <h1 class="app-title">集群算力监控</h1>
+          <span class="live-dot ${dotCls}" title="${state.paused ? '自动刷新已暂停' : offlineCount > 0 ? `${offlineCount} 台离线` : '全部节点在线'}"></span>
+          <span class="latency-meta mono" title="采集耗时 · 最近同步 ${escapeHtml(fmtTime(snap.collectedAt))}">${latencyHtml}</span>
         </div>
-        <div class="tabs ${compactTabs ? 'tabs-compact' : ''}" role="tablist">${tabsHtml.join('')}</div>
-      </div>
+        <div class="topbar-actions">
+          <button type="button" class="icon-btn ${filterActive ? 'is-active' : ''}" data-action="toggle-filter" title="筛选、排序与刷新控制">
+            <span>筛选</span>
+            ${hasActiveFilter() ? '<span class="filter-indicator"></span>' : ''}
+          </button>
+          <button type="button" class="icon-btn square" data-action="refresh" title="立即刷新全部节点" ${state.loading ? 'disabled' : ''}>
+            <span class="refresh-icon ${state.loading ? 'icon-spin' : ''}">↻</span>
+          </button>
+        </div>
+      </header>
     `
   }
 
-  function renderClusterSummary(hosts) {
-    const gpuHosts = hosts.filter((h) => h.online && h.nvidiaGpus && h.nvidiaGpus.length > 0)
-    if (gpuHosts.length < 2) return ''
-
-    const allGpus = gpuHosts.flatMap((h) => h.nvidiaGpus || [])
-    const counts = countGpuStates(allGpus)
-    if (counts.total === 0) return ''
-
-    const usedMiB = allGpus.reduce((s, g) => s + g.usedMiB, 0)
-    const totalMiB = allGpus.reduce((s, g) => s + g.totalMiB, 0)
-    const vramPct = totalMiB > 0 ? ((usedMiB / totalMiB) * 100).toFixed(0) : '0'
-    const pct = (n) => ((n / counts.total) * 100).toFixed(2)
-
-    const pills = [
-      `<span class="badge mono" title="完全空闲 + 活跃计算·可尝试共享">可调度 ${counts.schedulable}/${counts.total}</span>`
+  function renderFilterDrawer(snap, hosts) {
+    if (!state.filterOpen) return ''
+    const anyExpanded = hosts.some((h) => Boolean(state.expandedHosts[h.id]))
+    const filters = [
+      { id: 'all', label: '全部' },
+      { id: 'schedulable', label: '可调度' },
+      { id: 'alert', label: '高载/告警' },
+      { id: 'gpu', label: '仅GPU' }
     ]
-    if (counts.idle > 0) {
-      pills.push(`<span class="badge badge-idle"><span class="dot dot-idle"></span>${counts.idle} 完全空闲</span>`)
-    }
-    if (counts.shareable > 0) {
-      pills.push(`<span class="badge badge-shareable"><span class="dot dot-shareable"></span>${counts.shareable} 可共享</span>`)
-    }
-    if (counts.inefficient > 0) {
-      pills.push(`<span class="badge badge-inefficient"><span class="dot dot-inefficient"></span>${counts.inefficient} 低效</span>`)
-    }
-    if (counts.highLoad > 0) {
-      pills.push(`<span class="badge badge-high-load"><span class="dot dot-high-load"></span>${counts.highLoad} 高负载</span>`)
-    }
-    if (counts.saturated > 0) {
-      pills.push(`<span class="badge badge-saturated"><span class="dot dot-saturated"></span>${counts.saturated} 饱和</span>`)
-    }
-
+    const sorts = [
+      { id: 'default', label: '默认' },
+      { id: 'idle', label: '空闲优先' },
+      { id: 'vram', label: '显存降序' }
+    ]
     return `
-      <div class="panel cluster-banner" data-morph-key="cluster-banner">
-        <div class="cluster-banner-head">
-          <div class="cluster-banner-title">
-            <span>集群 GPU 总览</span>
-            <span class="badge mono">${gpuHosts.length} 机 · ${counts.total} 卡</span>
-          </div>
-          <div class="cluster-banner-meta mono">
-            <span>显存 ${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB (${vramPct}%)</span>
+      <div class="filter-drawer" data-morph-key="filter-drawer">
+        <div class="filter-row">
+          <div class="filter-group">
+            <span class="filter-label">范围</span>
+            ${filters
+              .map(
+                (f) =>
+                  `<button type="button" class="chip-btn ${state.filterMode === f.id ? 'is-active' : ''}" data-filter-mode="${f.id}">${f.label}</button>`
+              )
+              .join('')}
           </div>
         </div>
-        <div class="cluster-bar" title="${escapeHtml(formatGpuDist(counts))}">
-          ${counts.idle > 0 ? `<div class="bar-fill c-idle" style="width:${pct(counts.idle)}%"></div>` : ''}
-          ${counts.shareable > 0 ? `<div class="bar-fill c-shareable" style="width:${pct(counts.shareable)}%"></div>` : ''}
-          ${counts.inefficient > 0 ? `<div class="bar-fill c-inefficient" style="width:${pct(counts.inefficient)}%"></div>` : ''}
-          ${counts.highLoad > 0 ? `<div class="bar-fill c-high-load" style="width:${pct(counts.highLoad)}%"></div>` : ''}
-          ${counts.saturated > 0 ? `<div class="bar-fill c-saturated" style="width:${pct(counts.saturated)}%"></div>` : ''}
+        <div class="filter-row">
+          <div class="filter-group">
+            <span class="filter-label">排序</span>
+            ${sorts
+              .map(
+                (s) =>
+                  `<button type="button" class="chip-btn ${state.sortMode === s.id ? 'is-active' : ''}" data-sort-mode="${s.id}">${s.label}</button>`
+              )
+              .join('')}
+          </div>
+          <div class="filter-group">
+            <button type="button" class="chip-btn ${state.paused ? 'is-active' : ''}" data-action="toggle-pause">${state.paused ? '已暂停' : '自动中'}</button>
+            <button type="button" class="chip-btn" data-action="toggle-all-expand">${anyExpanded ? '收起全部' : '展开全部'}</button>
+          </div>
         </div>
-        <div class="cluster-pills">${pills.join('')}</div>
+        <div class="filter-row">
+          <span class="filter-meta mono">更新 ${escapeHtml(fmtTime(snap.collectedAt))} · 周期 ${snap.refreshIntervalSec || 15}s</span>
+          <span class="filter-meta mono">v0.5.0</span>
+        </div>
       </div>
     `
   }
 
-  function renderKpis(hosts) {
-    const cards = []
-    const isMultiHost = hosts.length >= 3
-    const compactLocalMac = hosts.length >= 6
-
+  function renderStatusBanner(hosts) {
+    const allGpus = []
     for (const h of hosts) {
-      if (!h.online) {
-        cards.push(`
-          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
-            <div class="kpi-label"><span>${escapeHtml(h.label)}</span><span class="dot dot-danger"></span></div>
-            <div class="kpi-val mono text-danger">离线</div>
-            <div class="kpi-sub">${escapeHtml(h.error || 'SSH 不可达')}</div>
-          </div>
-        `)
-        continue
-      }
-
-      if (h.platform === 'macos') {
-        const cpuDot = h.cpu && h.cpu.usagePct >= 85 ? 'dot-warn' : 'dot-ok'
-        const memWarn = h.alerts.some((a) => a.title.includes('内存'))
-        if (isMultiHost && (!h.isLocal || compactLocalMac)) {
-          const sev = hostSeverity(h)
-          const dotCls = sev === 'danger' ? 'dot-danger' : sev === 'warn' ? 'dot-warn' : 'dot-ok'
-          const gpuPart = h.appleGpu ? ` · GPU ${h.appleGpu.deviceUtilPct}%` : ''
-          const pressurePart =
-            h.memory && h.memory.pressureFreePct !== undefined
-              ? `可用 ${h.memory.pressureFreePct}%`
-              : ''
-          const swapPart =
-            h.memory && h.memory.swapTotalBytes > 0 ? `Swap ${Math.round(h.memory.swapUsedPct)}%` : ''
-          cards.push(`
-            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
-              <div class="kpi-label"><span>${escapeHtml(h.label)}</span><span class="dot ${dotCls}"></span></div>
-              <div class="kpi-val-row">
-                <div class="kpi-val mono">${h.cpu ? `CPU ${h.cpu.usagePct.toFixed(0)}%` : '--'}</div>
-                <span class="badge kpi-pill mono">${h.memory ? escapeHtml(fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes)) : '--'}</span>
-              </div>
-              <div class="kpi-sub">${escapeHtml([pressurePart, swapPart].filter(Boolean).join(' · ') + gpuPart)}</div>
-              <div class="kpi-sub kpi-sub-secondary mono">${h.cpu ? `${h.cpu.cores}核 · Load ${h.cpu.loadAvg[0].toFixed(1)}/${h.cpu.loadAvg[1].toFixed(1)}` : ''}</div>
-            </div>
-          `)
-          continue
-        }
-
-        cards.push(`
-          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
-            <div class="kpi-label"><span>${escapeHtml(h.label)} CPU</span><span class="dot ${cpuDot}"></span></div>
-            <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'}</div>
-            <div class="kpi-sub">${h.cpu ? `${h.cpu.cores}核 · Load ${h.cpu.loadAvg[0].toFixed(1)}/${h.cpu.loadAvg[1].toFixed(1)}` : ''}</div>
-          </div>
-        `)
-        const gpuPart = h.appleGpu ? ` · GPU ${h.appleGpu.deviceUtilPct}%` : ''
-        const pressurePart =
-          h.memory && h.memory.pressureFreePct !== undefined
-            ? `可用 ${h.memory.pressureFreePct}%`
-            : ''
-        const swapPart =
-          h.memory && h.memory.swapTotalBytes > 0 ? `Swap ${Math.round(h.memory.swapUsedPct)}%` : ''
-        cards.push(`
-          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
-            <div class="kpi-label"><span>${escapeHtml(h.label)} 内存${h.appleGpu ? ' / GPU' : ''}</span><span class="dot ${memWarn ? 'dot-warn' : 'dot-ok'}"></span></div>
-            <div class="kpi-val mono">${h.memory ? fmtGiBPair(h.memory.usedBytes, h.memory.totalBytes) : '--'}</div>
-            <div class="kpi-sub">${escapeHtml([pressurePart, swapPart].filter(Boolean).join(' · ') + gpuPart)}</div>
-          </div>
-        `)
-      } else {
-        const cpuMemSev = hostSeverity(h)
-        const cpuDot = cpuMemSev === 'danger' ? 'dot-danger' : cpuMemSev === 'warn' ? 'dot-warn' : 'dot-ok'
-        const hasGpus = Boolean(h.nvidiaGpus && h.nvidiaGpus.length > 0)
-
-        if (isMultiHost && hasGpus) {
-          const gpus = h.nvidiaGpus
-          const usedMiB = gpus.reduce((s, g) => s + g.usedMiB, 0)
-          const totalMiB = gpus.reduce((s, g) => s + g.totalMiB, 0)
-          const counts = countGpuStates(gpus)
-          const modelShort = shortGpuModel(gpus[0].name)
-          const gpuDotCls =
-            counts.idle > 0
-              ? 'dot-idle'
-              : counts.shareable > 0
-                ? 'dot-shareable'
-                : counts.inefficient > 0
-                  ? 'dot-inefficient'
-                  : counts.highLoad > 0
-                    ? 'dot-high-load'
-                    : 'dot-saturated'
-          const pillCls =
-            counts.idle > 0
-              ? 'badge-idle'
-              : counts.shareable > 0
-                ? 'badge-shareable'
-                : counts.inefficient > 0
-                  ? 'badge-inefficient'
-                  : counts.highLoad > 0
-                    ? 'badge-high-load'
-                    : 'badge-saturated'
-          const cpuSummary = h.cpu ? `CPU ${h.cpu.usagePct.toFixed(0)}%` : ''
-          const memSummary = h.memory
-            ? `RAM ${h.memory.usedPct.toFixed(0)}% (${fmtGiB(h.memory.usedBytes)}/${fmtGiB(h.memory.totalBytes)})`
-            : ''
-          const kpiTooltip = `${h.label} (${gpus.length}×${modelShort}) · 可调度 ${counts.schedulable}/${counts.total} (${counts.idle} 完全空闲 + ${counts.shareable} 可尝试共享) · ${counts.inefficient} 低效占卡 · ${counts.highLoad} 高负载 · ${counts.saturated} 饱和 · ${[cpuSummary, memSummary].filter(Boolean).join(' · ')}`
-
-          cards.push(`
-            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="${escapeHtml(kpiTooltip)}">
-              <div class="kpi-label">
-                <span>${escapeHtml(h.label)} · ${gpus.length}×${escapeHtml(modelShort)}</span>
-                <span class="dot ${gpuDotCls}"></span>
-              </div>
-              <div class="kpi-val-row">
-                <div class="kpi-val mono">${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB</div>
-                <span class="badge kpi-pill mono ${pillCls}">可调 ${counts.schedulable}/${counts.total}</span>
-              </div>
-              <div class="kpi-sub">${escapeHtml(formatGpuDist(counts))}</div>
-              <div class="kpi-sub kpi-sub-secondary mono">${escapeHtml([cpuSummary, memSummary].filter(Boolean).join(' · '))}</div>
-            </div>
-          `)
-          continue
-        }
-
-        cards.push(`
-          <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="点击查看 ${escapeHtml(h.label)} 详情">
-            <div class="kpi-label"><span>${escapeHtml(h.label)} CPU / 内存</span><span class="dot ${cpuDot}"></span></div>
-            <div class="kpi-val mono">${h.cpu ? h.cpu.usagePct.toFixed(1) + '%' : '--'} / ${h.memory ? h.memory.usedPct.toFixed(1) + '%' : '--'}</div>
-            <div class="kpi-sub">${h.cpu ? `${h.cpu.cores}核` : ''}${h.memory ? ` · RAM ${fmtGiB(h.memory.usedBytes)}/${fmtGiB(h.memory.totalBytes)}` : ''}</div>
-          </div>
-        `)
-        if (hasGpus) {
-          const usedMiB = h.nvidiaGpus.reduce((s, g) => s + g.usedMiB, 0)
-          const totalMiB = h.nvidiaGpus.reduce((s, g) => s + g.totalMiB, 0)
-          const counts = countGpuStates(h.nvidiaGpus)
-          const gpuDotCls =
-            counts.idle > 0
-              ? 'dot-idle'
-              : counts.shareable > 0
-                ? 'dot-shareable'
-                : counts.inefficient > 0
-                  ? 'dot-inefficient'
-                  : counts.highLoad > 0
-                    ? 'dot-high-load'
-                    : 'dot-saturated'
-          const kpiTooltip = `可调度 ${counts.schedulable}/${counts.total} (${counts.idle} 完全空闲 + ${counts.shareable} 活跃计算·可尝试共享) · ${counts.inefficient} 低效占卡 · ${counts.highLoad} 高负载计算 · ${counts.saturated} 资源饱和`
-          cards.push(`
-            <div class="panel kpi-card kpi-card-link" data-view="${escapeHtml(h.id)}" title="${escapeHtml(kpiTooltip)}">
-              <div class="kpi-label"><span>${escapeHtml(h.label)} ${h.nvidiaGpus.length}×GPU 显存</span><span class="dot ${gpuDotCls}"></span></div>
-              <div class="kpi-val mono">${(usedMiB / 1024).toFixed(0)} / ${(totalMiB / 1024).toFixed(0)} GB</div>
-              <div class="kpi-sub">${escapeHtml(formatGpuDist(counts))}</div>
-            </div>
-          `)
-        }
+      if (h.online && Array.isArray(h.nvidiaGpus)) {
+        for (const g of h.nvidiaGpus) allGpus.push(g)
       }
     }
-    const gridCls = cards.length === 3 || cards.length === 6 ? 'kpi-grid kpi-grid-3' : 'kpi-grid'
-    return `${renderClusterSummary(hosts)}<div class="${gridCls}" data-morph-key="kpi-grid">${cards.join('')}</div>`
+    const offlineCount = hosts.filter((h) => !h.online).length
+    const onlineCount = hosts.length - offlineCount
+
+    if (allGpus.length > 0) {
+      const counts = countGpuStates(allGpus)
+      const sqCls =
+        offlineCount > 0
+          ? 'sq-saturated'
+          : counts.idle > 0
+            ? 'sq-idle'
+            : counts.shareable > 0
+              ? 'sq-shareable'
+              : counts.inefficient > 0
+                ? 'sq-inefficient'
+                : 'sq-high-load'
+
+      const subParts = [`${counts.idle} 空闲`, `${counts.shareable} 可共享`]
+      if (counts.inefficient > 0 && counts.shareable === 0) {
+        subParts.push(`${counts.inefficient} 低效`)
+      }
+      const offlineHtml =
+        offlineCount > 0
+          ? `<span class="sep-dot"> · </span><span class="status-offline-tag">${offlineCount} 离线</span>`
+          : ''
+      const pausedHtml = state.paused ? `<span class="sep-dot"> · </span><span>已暂停</span>` : ''
+
+      const subHtml = subParts.map((p) => escapeHtml(p)).join('<span class="sep-dot">·</span>')
+      return `
+        <section class="status-banner" data-morph-key="status-banner" title="${escapeHtml(formatGpuDist(counts))}">
+          <div class="status-banner-left">
+            <span class="status-sq ${sqCls}"></span>
+            <span class="status-headline mono">${counts.schedulable} / ${counts.total} 卡可调度</span>
+          </div>
+          <div class="status-sub mono">${subHtml}${offlineHtml}${pausedHtml}</div>
+        </section>
+      `
+    }
+
+    const local = hosts.find((h) => h.online)
+    const sqCls = offlineCount > 0 ? 'sq-saturated' : 'sq-idle'
+    const rightMeta =
+      local && local.cpu && local.memory
+        ? `CPU ${Math.round(local.cpu.usagePct)}% · ${fmtCompactGiB(local.memory.usedBytes)}/${fmtCompactTotalGiB(local.memory.totalBytes)}G`
+        : `${onlineCount} 在线`
+    return `
+      <section class="status-banner" data-morph-key="status-banner">
+        <div class="status-banner-left">
+          <span class="status-sq ${sqCls}"></span>
+          <span class="status-headline mono">${onlineCount} / ${hosts.length} 主机在线</span>
+        </div>
+        <div class="status-sub mono">${escapeHtml(rightMeta)}</div>
+      </section>
+    `
   }
 
-  function renderAlerts(alerts) {
-    if (!alerts || alerts.length === 0) return ''
-    const chips = alerts.map((a) => {
-      const dotCls = a.severity === 'danger' ? 'dot-danger' : a.severity === 'warn' ? 'dot-warn' : 'dot-info'
+  function renderHostSummaryRight(host) {
+    if (!host.online) {
+      return `<span class="t-danger">连接失败</span>`
+    }
+
+    const gpus = host.nvidiaGpus || []
+    if (gpus.length > 0) {
+      const counts = countGpuStates(gpus)
+      const vramPct = hostVramPct(host)
+      let primary = ''
+      if (counts.idle > 0) {
+        primary = `<span class="t-idle">${counts.idle} 空闲</span>`
+      } else if (counts.shareable > 0) {
+        primary = `<span class="t-shareable">${counts.shareable} 可共享</span>`
+      } else if (counts.inefficient > 0) {
+        primary = `<span class="t-inefficient">${counts.inefficient} 低效</span>`
+      } else {
+        const cls = counts.saturated > 0 ? 't-danger' : 't-warn'
+        primary = `<span class="${cls}">0 空闲</span>`
+      }
+      return `${primary}<span class="sep-dot">·</span><span>显存 ${vramPct}%</span>`
+    }
+
+    const cpuStr = host.cpu ? `CPU ${Math.round(host.cpu.usagePct)}%` : 'CPU --'
+    const memStr = host.memory
+      ? `${fmtCompactGiB(host.memory.usedBytes)}/${fmtCompactTotalGiB(host.memory.totalBytes)}G`
+      : '--'
+    return `<span>${escapeHtml(cpuStr)}</span><span class="sep-dot">·</span><span>${escapeHtml(memStr)}</span>`
+  }
+
+  function buildGpuTooltip(g) {
+    const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
+    const pwrPct =
+      Number.isFinite(g.powerPct) && g.powerPct > 0
+        ? Math.round(g.powerPct)
+        : g.powerLimitW > 0
+          ? Math.round((g.powerW / g.powerLimitW) * 100)
+          : 0
+    const lines = [
+      `GPU ${g.index} · ${g.stateLabel || g.state}`,
+      `算力 ${Math.round(g.utilPct)}% · 访存 ${memUtilPct}% · 显存 ${fmtVramPair(g.usedMiB, g.totalMiB)} (${Math.round(g.memPct)}%)`,
+      `功耗 ${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W (${pwrPct}%) · 温度 ${Math.round(g.tempC)}°C`
+    ]
+    if (g.statusReason) lines.push(g.statusReason)
+    if (g.processes && g.processes.length > 0) {
+      for (const p of g.processes.slice(0, 4)) {
+        lines.push(`• [${p.user}] PID ${p.pid} ${p.name} (${(p.usedMiB / 1024).toFixed(1)}G)`)
+      }
+    } else {
+      lines.push('• 无计算进程')
+    }
+    return lines.join('\n')
+  }
+
+  function renderHostLine2(host) {
+    if (!host.online) {
       return `
-        <div class="alert-chip sev-${escapeHtml(a.severity)}">
-          <span class="dot ${dotCls}"></span>
-          <span><strong>${escapeHtml(a.title)}：</strong>${escapeHtml(a.detail)}</span>
+        <div class="tremor-wrap">
+          <div class="tremor-track">
+            <div class="tremor-fill fill-offline w-100"></div>
+          </div>
         </div>
       `
-    })
-    return `<div class="alerts" data-morph-key="alerts">${chips.join('')}</div>`
-  }
+    }
 
-  function renderDetailsSection(host) {
-    const detailKey = `details:${host.id}`
-    const isOpen = Boolean(state.openDetails[detailKey])
-    const hasProcs =
-      (host.topMemProcesses && host.topMemProcesses.length > 0) ||
-      (host.topCpuProcesses && host.topCpuProcesses.length > 0)
-    const hasDisks = host.disks && host.disks.length > 0
-    if (!hasProcs && !hasDisks) return ''
+    const gpus = host.nvidiaGpus || []
+    if (gpus.length > 0) {
+      return `
+        <div class="gpu-matrix" aria-label="${gpus.length} GPUs">
+          ${gpus
+            .map(
+              (g) =>
+                `<span class="gpu-seg ${gpuSegClass(g.state)}" data-morph-key="seg:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}"></span>`
+            )
+            .join('')}
+        </div>
+      `
+    }
 
-    const memRows = (host.topMemProcesses || [])
-      .map(
-        (p) => `
-        <tr>
-          <td title="${escapeHtml(p.user + ' · PID ' + p.pid)}">${escapeHtml(p.name)}</td>
-          <td class="right mono">${escapeHtml(fmtGiB(p.rssBytes))}</td>
-          <td class="right mono">${p.memPct.toFixed(1)}%</td>
-        </tr>`
+    const mem = host.memory
+    const cpu = host.cpu
+    const memPct = mem ? clampPct(mem.usedPct) : cpu ? clampPct(cpu.usagePct) : 0
+    const fillCls = memPct >= 90 ? 'fill-danger' : memPct >= 80 ? 'fill-warn' : 'fill-primary'
+    const tipParts = []
+    if (cpu) tipParts.push(`CPU ${cpu.usagePct.toFixed(1)}% (Load ${cpu.loadAvg[0].toFixed(2)})`)
+    if (mem) {
+      tipParts.push(
+        `内存 ${fmtCompactGiB(mem.usedBytes)}/${fmtCompactTotalGiB(mem.totalBytes)}G (${mem.usedPct.toFixed(0)}%)`
       )
-      .join('')
-
-    const cpuRows = (host.topCpuProcesses || [])
-      .map(
-        (p) => `
-        <tr>
-          <td title="${escapeHtml(p.user + ' · PID ' + p.pid)}">${escapeHtml(p.name)}</td>
-          <td class="right mono">${p.cpuPct.toFixed(1)}%</td>
-          <td class="right mono">${escapeHtml(fmtGiB(p.rssBytes))}</td>
-        </tr>`
-      )
-      .join('')
-
-    const diskRows = (host.disks || [])
-      .map(
-        (d) => `
-        <tr>
-          <td class="mono">${escapeHtml(d.mount)}</td>
-          <td class="right mono ${d.usedPct >= 90 ? 'text-danger' : d.usedPct >= 85 ? 'text-warn' : ''}">${d.usedPct}%</td>
-          <td class="right mono">${escapeHtml(fmtGiB(d.availBytes))} 余</td>
-          <td class="right mono">${escapeHtml(fmtGiB(d.totalBytes))}</td>
-        </tr>`
-      )
-      .join('')
+      if (mem.pressureFreePct !== undefined) tipParts.push(`压力可用 ${mem.pressureFreePct}%`)
+    }
+    if (host.appleGpu) tipParts.push(`${host.appleGpu.model} GPU ${host.appleGpu.deviceUtilPct}%`)
 
     return `
-      <details data-detail-key="${escapeHtml(detailKey)}" ${isOpen ? 'open' : ''}>
-        <summary>展开 ${escapeHtml(host.label)} Top 进程与磁盘明细</summary>
-        <div class="details-grid">
-          ${
-            memRows
-              ? `<div class="subcard table-wrap">
-                  <div class="subcard-title" style="margin-bottom:6px;">内存 Top 进程</div>
-                  <table>
-                    <thead><tr><th>进程</th><th class="right">RSS</th><th class="right">占比</th></tr></thead>
-                    <tbody>${memRows}</tbody>
-                  </table>
-                </div>`
-              : ''
-          }
-          ${
-            cpuRows
-              ? `<div class="subcard table-wrap">
-                  <div class="subcard-title" style="margin-bottom:6px;">CPU Top 进程</div>
-                  <table>
-                    <thead><tr><th>进程</th><th class="right">CPU</th><th class="right">RSS</th></tr></thead>
-                    <tbody>${cpuRows}</tbody>
-                  </table>
-                </div>`
-              : ''
-          }
+      <div class="tremor-wrap" title="${escapeHtml(tipParts.join(' · '))}">
+        <div class="tremor-track">
+          <div class="tremor-fill ${fillCls} ${widthClass(memPct)}"></div>
         </div>
-        ${
-          diskRows
-            ? `<div class="subcard table-wrap" style="margin-top:8px;">
-                <div class="subcard-title" style="margin-bottom:6px;">磁盘空间</div>
-                <table>
-                  <thead><tr><th>挂载点</th><th class="right">已用%</th><th class="right">可用</th><th class="right">总计</th></tr></thead>
-                  <tbody>${diskRows}</tbody>
-                </table>
-              </div>`
-            : ''
-        }
+      </div>
+    `
+  }
+
+  function shortGpuProcess(g) {
+    if (g.processes && g.processes.length > 0) {
+      const top = g.processes[0]
+      const extra = g.processes.length > 1 ? ` +${g.processes.length - 1}` : ''
+      const userPrefix = top.user && top.user !== 'unknown' ? `${top.user}:` : ''
+      return `${userPrefix}${top.name}${extra}`
+    }
+    if (g.processSummary && g.processSummary !== '空闲' && g.processSummary !== '—') {
+      return g.processSummary
+    }
+    if (g.state === 'idle') return '空闲'
+    return g.statusReason || g.stateLabel || '占用'
+  }
+
+  function renderDisksBlock(host) {
+    const disks = host.disks || []
+    if (disks.length === 0) return ''
+    return `
+      <div class="sub-block" data-morph-key="disks:${escapeHtml(host.id)}">
+        <div class="sub-block-head">
+          <span>本地磁盘 (${disks.length})</span>
+          <span class="mono">已用 / 可用</span>
+        </div>
+        <div class="disk-list">
+          ${disks
+            .map((d) => {
+              const fillCls = d.usedPct >= 90 ? 'fill-danger' : d.usedPct >= 80 ? 'fill-warn' : 'fill-primary'
+              const pctCls = d.usedPct >= 90 ? 't-danger' : d.usedPct >= 80 ? 't-warn' : ''
+              return `
+                <div class="disk-row" data-morph-key="disk:${escapeHtml(host.id)}:${escapeHtml(d.mount)}" title="${escapeHtml(d.filesystem)} → ${escapeHtml(d.mount)}">
+                  <div class="disk-meta">
+                    <span class="disk-mount mono">${escapeHtml(d.mount)}</span>
+                    <span class="disk-stat mono">${escapeHtml(fmtGiB(d.usedBytes))} / 余 ${escapeHtml(fmtGiB(d.availBytes))} · <span class="${pctCls}">${Math.round(d.usedPct)}%</span></span>
+                  </div>
+                  <div class="tremor-track slim">
+                    <div class="tremor-fill ${fillCls} ${widthClass(d.usedPct)}"></div>
+                  </div>
+                </div>
+              `
+            })
+            .join('')}
+        </div>
+      </div>
+    `
+  }
+
+  function renderTopProcessesBlock(host) {
+    const cpuProcs = (host.topCpuProcesses || []).slice(0, 4)
+    const memProcs = (host.topMemProcesses || []).slice(0, 4)
+    if (cpuProcs.length === 0 && memProcs.length === 0) return ''
+
+    const key = `proc:${host.id}`
+    const isOpen = Boolean(state.openDetails[key])
+    const rows = cpuProcs.length > 0 ? cpuProcs : memProcs
+
+    return `
+      <details class="proc-details" data-detail-key="${escapeHtml(key)}" ${isOpen ? 'open' : ''}>
+        <summary>
+          <span>Top 进程 (CPU / 内存)</span>
+          <span class="mono">${rows.length} 项 ▾</span>
+        </summary>
+        <div class="proc-body">
+          ${rows
+            .map(
+              (p) => `
+                <div class="proc-row">
+                  <span class="proc-name mono" title="[${escapeHtml(p.user)}] PID ${p.pid} ${escapeHtml(p.name)}">${escapeHtml(p.user)}:${escapeHtml(p.name)}</span>
+                  <span class="proc-val mono">${p.cpuPct.toFixed(0)}% · ${escapeHtml(fmtGiB(p.rssBytes))}</span>
+                </div>
+              `
+            )
+            .join('')}
+        </div>
       </details>
     `
   }
 
-  function renderMacHost(host) {
-    const cpu = host.cpu
-    const mem = host.memory
-    const gpu = host.appleGpu
-    const rootDisk =
-      host.disks.find((d) => d.mount === '/System/Volumes/Data') ||
-      host.disks.find((d) => d.mount === '/')
-    const diskBadge = rootDisk
-      ? `<span class="badge mono">${escapeHtml(rootDisk.mount === '/System/Volumes/Data' ? '数据盘' : '/')} ${rootDisk.usedPct}%（余 ${escapeHtml(fmtGiB(rootDisk.availBytes))}）</span>`
-      : ''
-
-    const wiredPct = mem && mem.totalBytes > 0 ? clampPct(((mem.wiredBytes || 0) / mem.totalBytes) * 100) : 0
-    const compPct = mem && mem.totalBytes > 0 ? clampPct(((mem.compressedBytes || 0) / mem.totalBytes) * 100) : 0
-    const activePct = mem ? clampPct(mem.usedPct - wiredPct - compPct) : 0
-
-    const gpuInUsePct =
-      gpu && mem && mem.totalBytes > 0 ? clampPct((gpu.inUseBytes / mem.totalBytes) * 100) : 0
-    const gpuAllocExtraPct =
-      gpu && mem && mem.totalBytes > 0
-        ? clampPct(((Math.max(0, gpu.allocBytes - gpu.inUseBytes)) / mem.totalBytes) * 100)
-        : 0
-
-    return `
-      <section class="panel" data-host-id="${escapeHtml(host.id)}">
-        <div class="section-head">
-          <div class="section-title">
-            <span>${escapeHtml(host.label)}</span>
-            <span class="badge mono">${escapeHtml(host.hostname)}</span>
-            ${host.connectedVia && host.connectedVia !== 'local' ? `<span class="badge mono">via ${escapeHtml(host.connectedVia)}</span>` : '<span class="badge">本机</span>'}
-          </div>
-          ${diskBadge}
-        </div>
-
-        <div class="metrics-grid ${gpu ? 'cols-3' : 'cols-2'}">
-          ${
-            cpu
-              ? `<div class="subcard">
-                  <div class="subcard-head">
-                    <span class="subcard-title">CPU 使用率</span>
-                    <span class="subcard-metric mono">${cpu.usagePct.toFixed(1)}%</span>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>User ${(cpu.userPct || 0).toFixed(1)}% · Sys ${(cpu.sysPct || 0).toFixed(1)}%</span>
-                      <span class="mono">Idle ${cpu.idlePct.toFixed(1)}%</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c1" style="width:${clampPct(cpu.userPct)}%"></div>
-                      <div class="bar-fill c3" style="width:${clampPct(cpu.sysPct)}%"></div>
-                    </div>
-                  </div>
-                  <div class="kv-list">
-                    <div class="kv"><span>芯片 / 核心</span><span class="mono">${cpu.cores}核 · ${escapeHtml(cpu.model)}</span></div>
-                    <div class="kv"><span>Load (1/5/15m)</span><span class="mono">${cpu.loadAvg.map((v) => v.toFixed(2)).join(' / ')}</span></div>
-                  </div>
-                </div>`
-              : ''
-          }
-
-          ${
-            mem
-              ? `<div class="subcard">
-                  <div class="subcard-head">
-                    <span class="subcard-title">统一内存 &amp; Swap</span>
-                    <span class="subcard-metric mono">${mem.usedPct.toFixed(1)}%</span>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>已用 ${escapeHtml(fmtGiB(mem.usedBytes))} / ${escapeHtml(fmtGiB(mem.totalBytes))}</span>
-                      <span class="mono">${mem.pressureFreePct !== undefined ? `压力可用 ${mem.pressureFreePct}%` : ''}</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c1" style="width:${wiredPct}%" title="Wired ${escapeHtml(fmtGiB(mem.wiredBytes || 0))}"></div>
-                      <div class="bar-fill c4" style="width:${compPct}%" title="压缩 ${escapeHtml(fmtGiB(mem.compressedBytes || 0))}"></div>
-                      <div class="bar-fill c2" style="width:${activePct}%" title="Active/Cache"></div>
-                    </div>
-                  </div>
-                  ${
-                    mem.swapTotalBytes > 0
-                      ? `<div class="bar-row">
-                          <div class="bar-meta">
-                            <span>Swap 已用</span>
-                            <span class="mono ${mem.swapUsedPct >= 75 ? 'text-warn' : ''}">${escapeHtml(fmtGiB(mem.swapUsedBytes))} / ${escapeHtml(fmtGiB(mem.swapTotalBytes))} (${mem.swapUsedPct.toFixed(0)}%)</span>
-                          </div>
-                          <div class="bar-track">
-                            <div class="bar-fill ${mem.swapUsedPct >= 85 ? 'c5' : 'c3'}" style="width:${clampPct(mem.swapUsedPct)}%"></div>
-                          </div>
-                        </div>`
-                      : ''
-                  }
-                  <div class="kv-list">
-                    <div class="kv"><span>Wired / 压缩</span><span class="mono">${escapeHtml(fmtGiB(mem.wiredBytes || 0))} / ${escapeHtml(fmtGiB(mem.compressedBytes || 0))}</span></div>
-                    <div class="kv"><span>完全空闲</span><span class="mono">${escapeHtml(fmtGiB(mem.freeBytes))}</span></div>
-                  </div>
-                </div>`
-              : ''
-          }
-
-          ${
-            gpu
-              ? `<div class="subcard">
-                  <div class="subcard-head">
-                    <span class="subcard-title">${escapeHtml(gpu.model)} GPU</span>
-                    <span class="subcard-metric mono">${gpu.deviceUtilPct}%</span>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>Dev / Ren / Til</span>
-                      <span class="mono">${gpu.deviceUtilPct}% / ${gpu.rendererUtilPct}% / ${gpu.tilerUtilPct}%</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c4" style="width:${clampPct(gpu.deviceUtilPct)}%"></div>
-                    </div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>统一显存</span>
-                      <span class="mono">${escapeHtml(fmtGiB(gpu.inUseBytes))} 在用 / ${escapeHtml(fmtGiB(gpu.allocBytes))} 分配</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c1" style="width:${gpuInUsePct}%"></div>
-                      <div class="bar-fill c2" style="width:${gpuAllocExtraPct}%; opacity: 0.4"></div>
-                    </div>
-                  </div>
-                  <div class="kv-list">
-                    <div class="kv"><span>GPU 核心</span><span class="mono">${gpu.cores ? `${gpu.cores} 核 · Metal` : 'Apple Silicon GPU'}</span></div>
-                    <div class="kv"><span>采集耗时</span><span class="mono">${host.durationMs} ms</span></div>
-                  </div>
-                </div>`
-              : ''
-          }
-        </div>
-
-        ${renderDetailsSection(host)}
-      </section>
-    `
-  }
-
-  function renderLinuxHost(host) {
+  function renderExpandedLinux(host) {
     const cpu = host.cpu
     const mem = host.memory
     const gpus = host.nvidiaGpus || []
-    const mode = state.gpuViewModes[host.id] || 'cards'
     const uptimeStr = fmtUptime(host.uptimeSec)
-    const rootDisk = host.disks.find((d) => d.mount === '/')
-    const dataDisk = host.disks.find((d) => d.mount === '/mnt/disk2') || host.disks.find((d) => d.mount.startsWith('/mnt/'))
-    const highLoad = cpu && (cpu.loadAvg[0] >= Math.max(cpu.cores * 2.5, 32) || cpu.loadAvg[0] >= 150)
+    const cpuFillCls = cpu && cpu.usagePct >= 90 ? 'fill-danger' : cpu && cpu.usagePct >= 75 ? 'fill-warn' : 'fill-primary'
+    const memFillCls = mem && mem.usedPct >= 90 ? 'fill-danger' : mem && mem.usedPct >= 80 ? 'fill-warn' : 'fill-primary'
 
-    const buffCachePct =
-      mem && mem.totalBytes > 0 ? clampPct(((mem.buffCacheBytes || 0) / mem.totalBytes) * 100) : 0
-
-    let gpuSectionHtml = ''
-    if (gpus.length > 0) {
-      const totalUsedMiB = gpus.reduce((s, g) => s + g.usedMiB, 0)
-      const totalCapMiB = gpus.reduce((s, g) => s + g.totalMiB, 0)
-      const totalPct = totalCapMiB > 0 ? ((totalUsedMiB / totalCapMiB) * 100).toFixed(1) : '0.0'
-      const totalPower = gpus.reduce((s, g) => s + g.powerW, 0)
-      const totalLimit = gpus.reduce((s, g) => s + g.powerLimitW, 0)
-      const modelName = gpus[0].name.replace(/^NVIDIA\s+/i, '')
-      const counts = countGpuStates(gpus)
-
-      const distPills = [
-        `<span class="badge mono" title="完全空闲 + 活跃计算·可尝试共享">可调度 ${counts.schedulable}/${counts.total}</span>`
-      ]
-      if (counts.idle > 0) {
-        distPills.push(`<span class="badge badge-idle"><span class="dot dot-idle"></span>${counts.idle} 完全空闲</span>`)
-      }
-      if (counts.shareable > 0) {
-        distPills.push(`<span class="badge badge-shareable"><span class="dot dot-shareable"></span>${counts.shareable} 可尝试共享</span>`)
-      }
-      if (counts.inefficient > 0) {
-        distPills.push(`<span class="badge badge-inefficient"><span class="dot dot-inefficient"></span>${counts.inefficient} 低效占卡</span>`)
-      }
-      if (counts.highLoad > 0) {
-        distPills.push(`<span class="badge badge-high-load"><span class="dot dot-high-load"></span>${counts.highLoad} 高负载</span>`)
-      }
-      if (counts.saturated > 0) {
-        distPills.push(`<span class="badge badge-saturated"><span class="dot dot-saturated"></span>${counts.saturated} 资源饱和</span>`)
-      }
-
-      const cardsHtml = gpus
-        .map((g) => {
-          const badgeCls = gpuBadgeClass(g.state)
-          const dotCls = gpuDotClass(g.state)
-          const stateBarCls = gpuBarClass(g.state)
-          const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
-          const powerPct =
-            Number.isFinite(g.powerPct) && g.powerPct > 0
-              ? Math.round(g.powerPct)
-              : g.powerLimitW > 0
-                ? Math.round((g.powerW / g.powerLimitW) * 100)
-                : 0
-          const reason = g.statusReason || g.stateLabel
-          const procTooltip = g.processes.length
-            ? g.processes
-                .map((p) => `[${p.user}] PID ${p.pid} ${p.name} (${(p.usedMiB / 1024).toFixed(1)}G)`)
-                .join('\n')
-            : '空闲'
-          return `
-            <div class="gpu-card ${escapeHtml(g.state)}" data-morph-key="gpu:${escapeHtml(host.id)}:${g.index}">
-              <div class="gpu-head">
-                <span class="gpu-id mono">GPU ${g.index}</span>
-                <span class="gpu-head-meta mono ${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</span>
-              </div>
-              <div class="gpu-state-row">
-                <span class="badge gpu-state-badge ${badgeCls}" title="${escapeHtml(reason)}"><span class="dot ${dotCls}"></span>${escapeHtml(g.stateLabel)}</span>
-              </div>
-              <div>
-                <div class="bar-meta" title="算力 Util ${g.utilPct}% · 访存控制器 Util ${memUtilPct}%">
-                  <span>算力 · 访存</span>
-                  <span class="mono">${g.utilPct}% · ${memUtilPct}%</span>
-                </div>
-                <div class="bar-track"><div class="bar-fill ${stateBarCls}" style="width:${clampPct(g.utilPct)}%"></div></div>
-                <div class="bar-track bar-thin" title="访存控制器利用率 ${memUtilPct}%"><div class="bar-fill c4" style="width:${clampPct(memUtilPct)}%"></div></div>
-              </div>
-              <div>
-                <div class="bar-meta"><span>显存</span><span class="mono">${fmtMiBToGB(g.usedMiB)}/${(g.totalMiB / 1024).toFixed(0)}G (${g.memPct.toFixed(0)}%)</span></div>
-                <div class="bar-track"><div class="bar-fill ${stateBarCls}" style="width:${clampPct(g.memPct)}%"></div></div>
-              </div>
-              <div class="gpu-stats mono">
-                <span>功耗 ${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W</span>
-                <span>${g.powerLimitW > 0 ? `${powerPct}%` : '--'}</span>
-              </div>
-              <div class="gpu-reason" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>
-              <div class="gpu-proc" title="${escapeHtml(procTooltip)}">${escapeHtml(g.processSummary)}</div>
-            </div>
-          `
-        })
-        .join('')
-
-      const tableRows = gpus
-        .map((g) => {
-          const badgeCls = gpuBadgeClass(g.state)
-          const dotCls = gpuDotClass(g.state)
-          const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
-          const powerPct =
-            Number.isFinite(g.powerPct) && g.powerPct > 0
-              ? Math.round(g.powerPct)
-              : g.powerLimitW > 0
-                ? Math.round((g.powerW / g.powerLimitW) * 100)
-                : 0
-          const reason = g.statusReason || ''
-          return `
-            <tr data-morph-key="gpu-row:${escapeHtml(host.id)}:${g.index}">
-              <td class="mono" style="font-weight:650;">GPU ${g.index}</td>
-              <td>
-                <span class="badge ${badgeCls}" title="${escapeHtml(reason)}"><span class="dot ${dotCls}"></span>${escapeHtml(g.stateLabel)}</span>
-              </td>
-              <td class="right mono" title="算力 ${g.utilPct}% · 访存 ${memUtilPct}%">${g.utilPct}% / ${memUtilPct}%</td>
-              <td class="right mono">${fmtMiBToGB(g.usedMiB)} / ${(g.totalMiB / 1024).toFixed(0)}G (${g.memPct.toFixed(0)}%)</td>
-              <td class="right mono ${g.tempC >= 82 ? 'text-danger' : ''}">${g.tempC}°C</td>
-              <td class="right mono">${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W${g.powerLimitW > 0 ? ` (${powerPct}%)` : ''}</td>
-              <td class="proc-cell">
-                <div>${escapeHtml(g.processSummary)}</div>
-                ${reason ? `<div class="table-reason">${escapeHtml(reason)}</div>` : ''}
-              </td>
-            </tr>
-          `
-        })
-        .join('')
-
-      gpuSectionHtml = `
-        <div class="gpu-toolbar">
-          <div class="section-title" style="font-size:12px;">
-            <span>${gpus.length}× ${escapeHtml(modelName)}</span>
-            <span class="badge mono">${(totalUsedMiB / 1024).toFixed(1)}/${(totalCapMiB / 1024).toFixed(0)} GB (${totalPct}%)</span>
-            ${totalLimit > 0 ? `<span class="badge mono">${Math.round(totalPower)}/${Math.round(totalLimit)} W</span>` : ''}
-          </div>
-          <div class="tabs">
-            <button class="tab-btn ${mode === 'cards' ? 'active' : ''}" data-gpu-host="${escapeHtml(host.id)}" data-gpu-mode="cards">卡片矩阵</button>
-            <button class="tab-btn ${mode === 'table' ? 'active' : ''}" data-gpu-host="${escapeHtml(host.id)}" data-gpu-mode="table">明细表格</button>
-          </div>
-        </div>
-        <div class="gpu-dist-pills">${distPills.join('')}</div>
-        ${
-          mode === 'cards'
-            ? `<div class="gpu-grid">${cardsHtml}</div>`
-            : `<div class="subcard table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>GPU</th>
-                      <th>状态</th>
-                      <th class="right">算力 / 访存</th>
-                      <th class="right">显存占用</th>
-                      <th class="right">温度</th>
-                      <th class="right">功耗</th>
-                      <th>主要进程 &amp; 判定依据</th>
+    const gpuTableHtml =
+      gpus.length > 0
+        ? `
+          <table class="gpu-table" data-morph-key="gputbl:${escapeHtml(host.id)}">
+            <thead>
+              <tr>
+                <th class="col-idx">卡</th>
+                <th class="col-util">算力</th>
+                <th class="col-vram">显存</th>
+                <th class="col-pwr">功耗</th>
+                <th class="col-tmp">温度</th>
+                <th class="col-proc">进程摘要</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${gpus
+                .map((g) => {
+                  const tempCls = g.tempC >= 82 ? 't-danger' : g.tempC >= 74 ? 't-warn' : ''
+                  const procText = shortGpuProcess(g)
+                  const procCls = g.state === 'idle' && (!g.processes || g.processes.length === 0) ? 'gpu-proc-idle' : 'gpu-proc-text'
+                  return `
+                    <tr data-morph-key="gpur:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}">
+                      <td class="col-idx mono"><span class="gpu-idx-cell"><span class="micro-sq ${gpuSqClass(g.state)}"></span>${g.index}</span></td>
+                      <td class="col-util mono">${Math.round(g.utilPct)}%</td>
+                      <td class="col-vram mono">${escapeHtml(fmtVramPair(g.usedMiB, g.totalMiB))}</td>
+                      <td class="col-pwr mono">${Math.round(g.powerW)}W</td>
+                      <td class="col-tmp mono ${tempCls}">${Math.round(g.tempC)}°</td>
+                      <td class="col-proc ${procCls}">${escapeHtml(procText)}</td>
                     </tr>
-                  </thead>
-                  <tbody>${tableRows}</tbody>
-                </table>
-              </div>`
-        }
-      `
-    }
+                  `
+                })
+                .join('')}
+            </tbody>
+          </table>
+        `
+        : ''
 
     return `
-      <section class="panel" data-host-id="${escapeHtml(host.id)}">
-        <div class="section-head">
-          <div class="section-title">
-            <span>${escapeHtml(host.label)}</span>
-            <span class="badge mono">${escapeHtml(host.hostname)}</span>
-            ${host.connectedVia && host.connectedVia !== 'local' ? `<span class="badge mono">via ${escapeHtml(host.connectedVia)}</span>` : ''}
+      <div class="host-detail" data-morph-key="detail:${escapeHtml(host.id)}">
+        <div class="metric-pair">
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span class="metric-k">CPU</span>
+              <span class="metric-v mono">${cpu ? `${cpu.usagePct.toFixed(1)}%` : '--'}</span>
+            </div>
+            <div class="tremor-track slim">
+              <div class="tremor-fill ${cpuFillCls} ${widthClass(cpu ? cpu.usagePct : 0)}"></div>
+            </div>
+            <div class="metric-foot mono">${cpu ? `${cpu.cores}C · Load ${cpu.loadAvg[0].toFixed(1)}` : '--'}</div>
           </div>
-          ${uptimeStr ? `<span class="badge mono">Up ${escapeHtml(uptimeStr)}</span>` : ''}
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span class="metric-k">内存</span>
+              <span class="metric-v mono">${mem ? `${fmtCompactGiB(mem.usedBytes)}/${fmtCompactTotalGiB(mem.totalBytes)}G (${Math.round(mem.usedPct)}%)` : '--'}</span>
+            </div>
+            <div class="tremor-track slim">
+              <div class="tremor-fill ${memFillCls} ${widthClass(mem ? mem.usedPct : 0)}"></div>
+            </div>
+            <div class="metric-foot mono">${
+              mem
+                ? `Cache ${fmtGiB(mem.buffCacheBytes || 0)}${mem.swapTotalBytes > 0 ? ` · Swap ${Math.round(mem.swapUsedPct)}%` : ''}`
+                : '--'
+            }</div>
+          </div>
         </div>
-
-        <div class="metrics-grid cols-2">
-          ${
-            cpu
-              ? `<div class="subcard">
-                  <div class="subcard-head">
-                    <span class="subcard-title">CPU (${cpu.cores} 核)</span>
-                    <span class="subcard-metric mono">${cpu.usagePct.toFixed(1)}%</span>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>User ${(cpu.userPct || 0).toFixed(1)}% · Sys ${(cpu.sysPct || 0).toFixed(1)}%</span>
-                      <span class="mono">Idle ${cpu.idlePct.toFixed(1)}%</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c1" style="width:${clampPct(cpu.userPct)}%"></div>
-                      <div class="bar-fill c3" style="width:${clampPct(cpu.sysPct)}%"></div>
-                    </div>
-                  </div>
-                  <div class="kv-list">
-                    <div class="kv"><span>型号</span><span class="mono" title="${escapeHtml(cpu.model)}">${escapeHtml(cpu.model)}</span></div>
-                    <div class="kv">
-                      <span>Load (1/5/15m)</span>
-                      <span class="mono ${highLoad ? 'text-danger' : ''}">${cpu.loadAvg.map((v) => (v >= 100 ? v.toFixed(0) : v.toFixed(2))).join(' / ')}</span>
-                    </div>
-                  </div>
-                </div>`
-              : ''
-          }
-
-          ${
-            mem
-              ? `<div class="subcard">
-                  <div class="subcard-head">
-                    <span class="subcard-title">系统内存 (${escapeHtml(fmtGiB(mem.totalBytes))})</span>
-                    <span class="subcard-metric mono">${mem.usedPct.toFixed(1)}%</span>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta">
-                      <span>Used ${escapeHtml(fmtGiB(mem.usedBytes))} · Cache ${escapeHtml(fmtGiB(mem.buffCacheBytes || 0))}</span>
-                      <span class="mono">可用 ${mem.availablePct !== undefined ? mem.availablePct.toFixed(0) + '%' : ''}</span>
-                    </div>
-                    <div class="bar-track">
-                      <div class="bar-fill c1" style="width:${clampPct(mem.usedPct)}%"></div>
-                      <div class="bar-fill c2" style="width:${buffCachePct}%; opacity: 0.35"></div>
-                    </div>
-                  </div>
-                  <div class="kv-list">
-                    <div class="kv">
-                      <span>Swap 已用</span>
-                      <span class="mono">${mem.swapTotalBytes > 0 ? `${escapeHtml(fmtGiB(mem.swapUsedBytes))} / ${escapeHtml(fmtGiB(mem.swapTotalBytes))} (${mem.swapUsedPct.toFixed(0)}%)` : '无'}</span>
-                    </div>
-                    <div class="kv">
-                      <span>磁盘 / ${dataDisk ? `· ${escapeHtml(dataDisk.mount)}` : ''}</span>
-                      <span class="mono ${(rootDisk && rootDisk.usedPct >= 90) || (dataDisk && dataDisk.usedPct >= 95) ? 'text-danger' : (rootDisk && rootDisk.usedPct >= 85) || (dataDisk && dataDisk.usedPct >= 90) ? 'text-warn' : ''}">
-                        ${rootDisk ? `${rootDisk.usedPct}% (余${escapeHtml(fmtGiB(rootDisk.availBytes))})` : '--'}
-                        ${dataDisk ? ` · ${dataDisk.usedPct}% (余${escapeHtml(fmtGiB(dataDisk.availBytes))})` : ''}
-                      </span>
-                    </div>
-                  </div>
-                </div>`
-              : ''
-          }
+        ${gpuTableHtml}
+        ${renderDisksBlock(host)}
+        ${renderTopProcessesBlock(host)}
+        <div class="detail-meta mono">
+          <span class="detail-route" title="${escapeHtml(host.connectedVia || '')}">${escapeHtml(host.connectedVia || host.hostname)}</span>
+          <span>${uptimeStr ? `up ${escapeHtml(uptimeStr)} · ` : ''}${Math.round(host.durationMs || 0)}ms</span>
         </div>
-
-        ${gpuSectionHtml}
-        ${renderDetailsSection(host)}
-      </section>
+      </div>
     `
   }
 
-  function renderOfflineHost(host) {
+  function renderExpandedMac(host) {
+    const cpu = host.cpu
+    const mem = host.memory
+    const gpu = host.appleGpu
+    const cpuFillCls = cpu && cpu.usagePct >= 85 ? 'fill-danger' : cpu && cpu.usagePct >= 70 ? 'fill-warn' : 'fill-primary'
+    const memFillCls = mem && mem.usedPct >= 90 ? 'fill-danger' : mem && mem.usedPct >= 80 ? 'fill-warn' : 'fill-primary'
+
+    return `
+      <div class="host-detail" data-morph-key="detail:${escapeHtml(host.id)}">
+        <div class="metric-pair">
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span class="metric-k">CPU</span>
+              <span class="metric-v mono">${cpu ? `${cpu.usagePct.toFixed(1)}%` : '--'}</span>
+            </div>
+            <div class="tremor-track slim">
+              <div class="tremor-fill ${cpuFillCls} ${widthClass(cpu ? cpu.usagePct : 0)}"></div>
+            </div>
+            <div class="metric-foot mono">${cpu ? `${cpu.cores}C · Load ${cpu.loadAvg[0].toFixed(2)}` : '--'}</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-head">
+              <span class="metric-k">统一内存</span>
+              <span class="metric-v mono">${mem ? `${fmtCompactGiB(mem.usedBytes)}/${fmtCompactTotalGiB(mem.totalBytes)}G (${Math.round(mem.usedPct)}%)` : '--'}</span>
+            </div>
+            <div class="tremor-track slim">
+              <div class="tremor-fill ${memFillCls} ${widthClass(mem ? mem.usedPct : 0)}"></div>
+            </div>
+            <div class="metric-foot mono">${
+              mem
+                ? `Wired ${fmtGiB(mem.wiredBytes || 0)} · 压缩 ${fmtGiB(mem.compressedBytes || 0)}${mem.pressureFreePct !== undefined ? ` · 压力余 ${mem.pressureFreePct}%` : ''}`
+                : '--'
+            }</div>
+          </div>
+        </div>
+        ${
+          gpu
+            ? `
+              <div class="sub-block" data-morph-key="agpu:${escapeHtml(host.id)}">
+                <div class="metric-head">
+                  <span class="metric-k">${escapeHtml(gpu.model)}${gpu.cores ? ` (${gpu.cores}C)` : ''} GPU</span>
+                  <span class="metric-v mono">Dev ${gpu.deviceUtilPct}% · 显存 ${escapeHtml(fmtGiB(gpu.inUseBytes))}</span>
+                </div>
+                <div class="tremor-track slim">
+                  <div class="tremor-fill fill-primary ${widthClass(gpu.deviceUtilPct)}"></div>
+                </div>
+                <div class="metric-foot mono">Ren ${gpu.rendererUtilPct}% · Til ${gpu.tilerUtilPct}% · 分配 ${escapeHtml(fmtGiB(gpu.allocBytes))}${mem && mem.swapTotalBytes > 0 ? ` · Swap ${fmtGiB(mem.swapUsedBytes)}/${fmtGiB(mem.swapTotalBytes)}` : ''}</div>
+              </div>
+            `
+            : ''
+        }
+        ${renderDisksBlock(host)}
+        ${renderTopProcessesBlock(host)}
+        <div class="detail-meta mono">
+          <span class="detail-route">${escapeHtml(host.hostname || 'local')}</span>
+          <span>${Math.round(host.durationMs || 0)}ms</span>
+        </div>
+      </div>
+    `
+  }
+
+  function renderExpandedOffline(host) {
     const targets =
-      host.attemptedTargets && host.attemptedTargets.length
-        ? host.attemptedTargets.join(
-            host.attemptedTargets.some((t) => t.includes('→')) ? ' / ' : ' → '
-          )
+      host.attemptedTargets && host.attemptedTargets.length > 0
+        ? host.attemptedTargets.join(' / ')
         : host.label
     return `
-      <section class="panel" data-host-id="${escapeHtml(host.id)}">
-        <div class="section-head">
-          <div class="section-title">
-            <span class="dot dot-danger"></span>
-            <span>${escapeHtml(host.label)}</span>
-            <span class="badge badge-hot">离线</span>
-          </div>
-          <span class="badge mono">${escapeHtml(targets)}</span>
-        </div>
-        <div class="offline-box">
-          <div class="offline-err">${escapeHtml(host.error || 'SSH 连接超时或认证失败')}</div>
-          <div class="offline-hint">请检查本机 ~/.ssh/config 与免密 SSH 连通性（支持 primary|fallback 与 jump&gt;target 跳板语法），或在 Orca Settings → Plugins → Host Resource Board 调整 remoteHosts / sshTimeoutSec。</div>
-        </div>
-      </section>
+      <div class="host-detail" data-morph-key="detail:${escapeHtml(host.id)}">
+        <div class="offline-err">${escapeHtml(host.error || 'SSH 连接超时或认证失败')}</div>
+        <div class="offline-hint">路由：<span class="mono">${escapeHtml(targets)}</span>。请检查 ~/.ssh/config 免密连通性或调整插件设置。</div>
+      </div>
     `
   }
 
+  function renderHostItem(host, allHosts) {
+    const expanded = Boolean(state.expandedHosts[host.id])
+    const { name, spec } = parseHostDisplay(host, allHosts)
+    const rightSummaryTip =
+      host.online && host.nvidiaGpus && host.nvidiaGpus.length > 0
+        ? formatGpuDist(countGpuStates(host.nvidiaGpus))
+        : host.hostname || host.label
+
+    const detailHtml = expanded
+      ? !host.online
+        ? renderExpandedOffline(host)
+        : host.platform === 'macos'
+          ? renderExpandedMac(host)
+          : renderExpandedLinux(host)
+      : ''
+
+    return `
+      <article class="host-item ${expanded ? 'is-expanded' : ''}" data-morph-key="host:${escapeHtml(host.id)}" data-host-id="${escapeHtml(host.id)}">
+        <button type="button" class="host-row-btn" data-toggle-host="${escapeHtml(host.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
+          <div class="host-line1">
+            <div class="host-ident">
+              <span class="host-chevron">${expanded ? '▾' : '▸'}</span>
+              <span class="host-name mono">${escapeHtml(name)}</span>
+              <span class="host-spec">${escapeHtml(spec)}</span>
+            </div>
+            <div class="host-summary mono" title="${escapeHtml(rightSummaryTip)}">
+              ${renderHostSummaryRight(host)}
+            </div>
+          </div>
+          ${renderHostLine2(host)}
+        </button>
+        ${detailHtml}
+      </article>
+    `
+  }
+
+  function renderLegendBar(hosts) {
+    const a2 = isUsingA2Cache(hosts)
+    return `
+      <footer class="legend-bar" data-morph-key="legend-bar">
+        <div class="legend-items">
+          <span class="legend-item"><span class="micro-sq sq-idle"></span>空闲</span>
+          <span class="legend-item"><span class="micro-sq sq-inefficient"></span>低效占卡</span>
+          <span class="legend-item"><span class="micro-sq sq-shareable"></span>可共享</span>
+          <span class="legend-item"><span class="micro-sq sq-high-load"></span>高载</span>
+          <span class="legend-item"><span class="micro-sq sq-saturated"></span>饱和</span>
+        </div>
+        <span class="legend-source mono">${a2 ? 'A2 4s 缓存' : '实时探针'}</span>
+      </footer>
+    `
+  }
+
+  /* ========================================================================
+     Keyed In-Place DOM Morphing (Zero Flicker, Preserves Scroll & Details)
+     ======================================================================== */
   function getNodeKey(node) {
     if (!node || node.nodeType !== 1) return null
     return (
@@ -915,7 +821,6 @@
     const isRefreshBtn =
       existing.tagName === 'BUTTON' && existing.getAttribute('data-action') === 'refresh'
 
-    // Remove stale attributes
     const existingAttrs = existing.attributes
     for (let i = existingAttrs.length - 1; i >= 0; i--) {
       const name = existingAttrs[i].name
@@ -926,7 +831,6 @@
       }
     }
 
-    // Set changed or new attributes
     const nextAttrs = next.attributes
     for (let i = 0; i < nextAttrs.length; i++) {
       const { name, value } = nextAttrs[i]
@@ -990,7 +894,6 @@
         }
       }
 
-      // Drop any obsolete keyed node at cursor that won't be used later
       while (cursor) {
         const cursorKey = getNodeKey(cursor)
         if (!cursorKey || nextKeySet.has(cursorKey)) break
@@ -1036,27 +939,28 @@
     btn.disabled = Boolean(state.loading)
     const icon = btn.querySelector('.refresh-icon')
     if (icon) icon.classList.toggle('icon-spin', Boolean(state.loading))
-    const label = btn.querySelector('.refresh-label')
-    if (label) label.textContent = state.loading ? '采集中' : '刷新'
   }
 
   function computeRenderSig() {
     const snap = state.snapshot
-    const gpuModes = Object.keys(state.gpuViewModes)
+    const expandedKey = Object.keys(state.expandedHosts)
+      .filter((k) => state.expandedHosts[k])
       .sort()
-      .map((k) => `${k}:${state.gpuViewModes[k]}`)
       .join(',')
-    const hostSummary = snap && Array.isArray(snap.hosts)
-      ? snap.hosts.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.collectedAt}`).join('|')
-      : ''
+    const hostSummary =
+      snap && Array.isArray(snap.hosts)
+        ? snap.hosts.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.collectedAt}`).join('|')
+        : ''
     return JSON.stringify([
       snap ? snap.collectedAt : null,
       snap ? snap.refreshIntervalSec : null,
       hostSummary,
       state.error || '',
-      state.selectedView,
+      state.filterOpen,
+      state.filterMode,
+      state.sortMode,
       state.paused,
-      gpuModes
+      expandedKey
     ])
   }
 
@@ -1076,9 +980,9 @@
           root,
           `
           <div class="boot-state" data-morph-key="boot-error">
-            <div class="boot-title text-danger">采集失败</div>
+            <div class="boot-title t-danger">采集失败</div>
             <div class="boot-sub">${escapeHtml(state.error)}</div>
-            <button class="ctrl-btn" data-action="refresh">重试刷新</button>
+            <button type="button" class="icon-btn" data-action="refresh">重试刷新</button>
           </div>
           `
         )
@@ -1089,10 +993,6 @@
 
     const snap = state.snapshot
     const hosts = snap.hosts || []
-    if (state.selectedView !== 'all' && !hosts.some((h) => h.id === state.selectedView)) {
-      state.selectedView = 'all'
-    }
-
     const sig = computeRenderSig()
     if (!forceRender && sig === state.lastRenderSig) {
       syncLoadingUi()
@@ -1100,41 +1000,23 @@
     }
     state.lastRenderSig = sig
 
-    const visibleHosts =
-      state.selectedView === 'all' ? hosts : hosts.filter((h) => h.id === state.selectedView)
-    const visibleAlerts =
-      state.selectedView === 'all'
-        ? snap.alerts || []
-        : (snap.alerts || []).filter((a) => a.hostId === state.selectedView)
-
-    const hostSections = visibleHosts
-      .map((h) => {
-        if (!h.online) return renderOfflineHost(h)
-        if (h.platform === 'macos') return renderMacHost(h)
-        return renderLinuxHost(h)
-      })
-      .join('')
+    const visibleHosts = orderAndFilterHosts(hosts)
+    const listHtml =
+      visibleHosts.length > 0
+        ? visibleHosts.map((h) => renderHostItem(h, hosts)).join('')
+        : `<div class="empty-state">当前筛选条件下无匹配节点</div>`
 
     morphHtml(
       root,
       `
-      ${renderTopbar(snap)}
-      ${state.selectedView === 'all' ? renderKpis(hosts) : ''}
-      ${renderAlerts(visibleAlerts)}
-      ${hostSections}
-      <div class="footer-note" data-morph-key="footer">
-        <div class="footer-legend">
-          <span class="legend-item"><span class="dot dot-idle"></span><strong>完全空闲</strong>(无任务)</span>
-          <span class="legend-item"><span class="dot dot-inefficient"></span><strong>低效占卡</strong>(占卡低算力)</span>
-          <span class="legend-item"><span class="dot dot-shareable"></span><strong>活跃计算 · 可尝试共享</strong>(活跃有余量)</span>
-          <span class="legend-item"><span class="dot dot-high-load"></span><strong>高负载计算</strong>(算力/访存繁忙)</span>
-          <span class="legend-item"><span class="dot dot-saturated"></span><strong>资源饱和</strong>(接近瓶颈)</span>
-        </div>
-        <div class="footer-meta">
-          <span>综合算力 · 访存(紫条) · 显存 · 功耗 · 温度 · 持续特征判定</span>
-          <span class="mono">Host Resource Board v0.4.0</span>
-        </div>
-      </div>
+      ${renderTopbar(snap, hosts)}
+      ${renderFilterDrawer(snap, hosts)}
+      ${renderStatusBanner(hosts)}
+      ${state.error ? `<div class="error-strip" data-morph-key="err-strip">${escapeHtml(state.error)}</div>` : ''}
+      <main class="host-list" data-morph-key="host-list">
+        ${listHtml}
+      </main>
+      ${renderLegendBar(hosts)}
       `
     )
     syncLoadingUi()
@@ -1194,12 +1076,19 @@
 
     root.addEventListener('click', (ev) => {
       const target =
-        ev.target && ev.target.closest ? ev.target.closest('button, [data-view]') : null
+        ev.target && ev.target.closest
+          ? ev.target.closest('button, [data-toggle-host], [data-filter-mode], [data-sort-mode]')
+          : null
       if (!target) return
 
       const action = target.getAttribute('data-action')
       if (action === 'refresh') {
         void fetchSnapshot(true)
+        return
+      }
+      if (action === 'toggle-filter') {
+        state.filterOpen = !state.filterOpen
+        render()
         return
       }
       if (action === 'toggle-pause') {
@@ -1214,18 +1103,33 @@
         }
         return
       }
-
-      const view = target.getAttribute('data-view')
-      if (view) {
-        state.selectedView = view
+      if (action === 'toggle-all-expand') {
+        const hosts = (state.snapshot && state.snapshot.hosts) || []
+        const anyExpanded = hosts.some((h) => Boolean(state.expandedHosts[h.id]))
+        for (const h of hosts) {
+          state.expandedHosts[h.id] = !anyExpanded
+        }
         render()
         return
       }
 
-      const gpuHost = target.getAttribute('data-gpu-host')
-      const gpuMode = target.getAttribute('data-gpu-mode')
-      if (gpuHost && (gpuMode === 'cards' || gpuMode === 'table')) {
-        state.gpuViewModes[gpuHost] = gpuMode
+      const toggleHostId = target.getAttribute('data-toggle-host')
+      if (toggleHostId) {
+        state.expandedHosts[toggleHostId] = !state.expandedHosts[toggleHostId]
+        render()
+        return
+      }
+
+      const fMode = target.getAttribute('data-filter-mode')
+      if (fMode) {
+        state.filterMode = fMode
+        render()
+        return
+      }
+
+      const sMode = target.getAttribute('data-sort-mode')
+      if (sMode) {
+        state.sortMode = sMode
         render()
       }
     })
@@ -1264,13 +1168,13 @@
       window.orca.plugin.on('ui.view', (payload) => {
         if (!payload || typeof payload !== 'object') return
         if (typeof payload.view === 'string' && payload.view) {
-          state.selectedView = payload.view
-        }
-        if (
-          typeof payload.hostId === 'string' &&
-          (payload.gpuMode === 'cards' || payload.gpuMode === 'table')
-        ) {
-          state.gpuViewModes[payload.hostId] = payload.gpuMode
+          if (payload.view === 'all') {
+            for (const k of Object.keys(state.expandedHosts)) {
+              state.expandedHosts[k] = false
+            }
+          } else {
+            state.expandedHosts[payload.view] = true
+          }
         }
         render()
       })
@@ -1278,7 +1182,7 @@
 
     if (window.orca && typeof window.orca.on === 'function') {
       window.orca.on('theme', () => {
-        // CSS variables & html.dark/light class update automatically
+        // html.dark / light theme tokens update automatically
       })
     }
   }

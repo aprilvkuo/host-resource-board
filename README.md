@@ -97,6 +97,12 @@ The daemon (`scripts/hrb-cache-daemon.py`) uses only the Python 3 standard libra
 
 ## Changelog
 
+### v0.5.0
+- Redesigned sidebar panel UI into **Plan A · Linear Minimal One-Screen List** with the **Matte Obsidian Dark Design System** (`#0B0C0E` canvas, `#121417` / `#181A1F` surfaces, `#0E1013` inset detail drawers, 1px hairline borders, zero heavy shadows, tabular monospace alignment, and crisp Light mode parity).
+- Collapsed top chrome to 2 minimal layers: single-line header (`集群算力监控` + live status dot + collection latency/A2 badge + collapsible `筛选` drawer + `↻` refresh button) and a Linear Status-style matte schedulability banner (`■ N / 36 卡可调度`).
+- Replaced nested per-host and per-GPU card boxes with a unified 6-host click-to-expand Linear accordion matrix: 2 lines per collapsed host (bold monospace hostname + spec + right-aligned schedulable/VRAM or Mac CPU/Mem readout over a 5-tier matte segmented GPU matrix strip or 4px Tremor capacity bar), expanding in place via Keyed DOM Morphing to reveal CPU/RAM bars, per-GPU detail table, local disk mounts, and collapsible Top processes.
+- Eliminated all inline `style=` attributes using quantified CSS width classes (`.w-0`..`.w-100`) for strict offline CSP compliance, while keeping Plan A2 hub caching, SSH ControlMaster, 5-tier GPU classification, status bar summary, and `orca-plugin.json` permissions (`settings:own`) & settings 100% unchanged.
+
 ### v0.4.0
 - **Hub Cluster Cache (Plan A2) + SSH ControlMaster**: Added `scripts/hrb-cache-daemon.py`, `scripts/host-resource-board-cache.service`, and `scripts/install-gpu3-cache.sh` for zero-dependency hub-side caching on `gpu3` (zero intrusion on internal GPU nodes). Added plugin-scoped short-path SSH `ControlMaster` reuse (`/tmp/hrb-cm-<uid>/%C`) and single-roundtrip hub cache reading with hub-clock freshness check (`<= 30s`, immune to clock skew) and seamless per-host fallback to live SSH probes, cutting 6-host / 36-GPU refresh latency from ~4s to ~230ms.
 - **Sub-150ms Local macOS Probe**: Replaced the blocking `top -l 2 -n 0 -s 1` (~1.9s) call on local macOS hosts with Node `os.cpus()` tick deltas + `vm_stat` + parallel `ioreg`/`ps` (`MAC_FAST_PROBE_SCRIPT`), cutting local Mac probing to ~50–120ms while maintaining 100% backward compatibility with legacy `===TOP===` outputs.
