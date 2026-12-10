@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "host-resource-board",
   "name": "Host Resource Board",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Live multi-host CPU, memory, swap, disk, process, and GPU (Apple Silicon & NVIDIA) resource monitor sidebar panel and status bar for local and SSH hosts.",
   "author": {
     "name": "aprilvkuo",

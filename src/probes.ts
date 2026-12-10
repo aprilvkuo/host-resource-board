@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { cpus as osCpus, type CpuInfo } from 'node:os'
 import {
   evaluateHostAlerts,
@@ -37,6 +38,12 @@ export type CommandExecFn = (
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024
 export const MAX_REMOTE_CONCURRENCY = 5
 export const HUB_CACHE_MAX_AGE_MS = 30_000
+export const HUB_CACHE_COLD_TIMEOUT_MS = 8_000
+export const HUB_CACHE_HOT_TIMEOUT_MS = 4_000
+export const FALLBACK_CONNECT_TIMEOUT_SEC = 4
+export const SSH_CONTROL_PERSIST_SEC = 300
+export const SSH_SERVER_ALIVE_INTERVAL_SEC = 15
+export const SSH_SERVER_ALIVE_COUNT_MAX = 3
 const MAC_COLD_CPU_SAMPLE_MS = 120
 
 export interface CpuTickTotals {
@@ -426,13 +433,41 @@ export const defaultExecRunner: CommandExecFn = (file, args, options) => {
 export interface SshProbeOptions {
   controlMasterDir?: string | null
   disableControlMaster?: boolean
+  isFallbackRoute?: boolean
 }
 
 export function getSshControlMasterDir(): string | null {
   if (process.platform === 'win32') return null
   if (process.env.HRB_DISABLE_SSH_CONTROL_MASTER === '1') return null
   const uid = typeof process.getuid === 'function' ? process.getuid() : 'u'
-  return `/tmp/hrb-cm-${uid}`
+  return `/tmp/orca-ssh-cm-${uid}`
+}
+
+export function hasActiveControlMasterSocket(controlMasterDir: string | null): boolean {
+  if (!controlMasterDir) return false
+  try {
+    const entries = readdirSync(controlMasterDir)
+    for (const name of entries) {
+      if (!name || name.startsWith('.')) continue
+      try {
+        if (lstatSync(join(controlMasterDir, name)).isSocket()) {
+          return true
+        }
+      } catch {
+        // ignore race when socket is removed concurrently
+      }
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+export function resolveHubCacheTimeoutMs(
+  controlMasterDir: string | null,
+  hasActiveSocket: boolean = hasActiveControlMasterSocket(controlMasterDir)
+): number {
+  return hasActiveSocket ? HUB_CACHE_HOT_TIMEOUT_MS : HUB_CACHE_COLD_TIMEOUT_MS
 }
 
 function ensureControlMasterDir(dir: string | null): string | null {
@@ -467,16 +502,16 @@ function buildSshBaseOpts(connectTimeout: number, controlMasterDir: string | nul
     '-o',
     'StrictHostKeyChecking=accept-new',
     '-o',
-    'ServerAliveInterval=3',
+    `ServerAliveInterval=${SSH_SERVER_ALIVE_INTERVAL_SEC}`,
     '-o',
-    'ServerAliveCountMax=1'
+    `ServerAliveCountMax=${SSH_SERVER_ALIVE_COUNT_MAX}`
   ]
   if (controlMasterDir) {
     opts.push(
       '-o',
       'ControlMaster=auto',
       '-o',
-      'ControlPersist=180',
+      `ControlPersist=${SSH_CONTROL_PERSIST_SEC}`,
       '-o',
       `ControlPath=${controlMasterDir}/%C`
     )
@@ -489,10 +524,13 @@ export function buildSshProbeArgs(
   sshTimeoutSec: number,
   options?: SshProbeOptions
 ): string[] {
-  const connectTimeout = Math.max(2, Math.round(sshTimeoutSec))
+  const baseConnectTimeout = Math.max(2, Math.round(sshTimeoutSec))
+  const outerConnectTimeout = options?.isFallbackRoute
+    ? Math.min(FALLBACK_CONNECT_TIMEOUT_SEC, baseConnectTimeout)
+    : baseConnectTimeout
   const cmDir = resolveSshControlMasterDir(options, false)
-  const outerOpts = buildSshBaseOpts(connectTimeout, cmDir)
-  const innerOpts = buildSshBaseOpts(connectTimeout, null)
+  const outerOpts = buildSshBaseOpts(outerConnectTimeout, cmDir)
+  const innerOpts = buildSshBaseOpts(baseConnectTimeout, null)
 
   if (route.jumpHost) {
     if (!isValidSshTarget(route.jumpHost) || !isValidSshTarget(route.target)) {
@@ -515,7 +553,10 @@ export function buildSshHubCacheArgs(
   if (!isValidSshTarget(hubTarget)) {
     throw new Error(`Unsafe SSH hub target rejected: ${hubTarget}`)
   }
-  const connectTimeout = Math.max(2, Math.min(4, Math.round(sshTimeoutSec)))
+  const baseConnectTimeout = Math.max(2, Math.round(sshTimeoutSec))
+  const connectTimeout = options?.isFallbackRoute
+    ? Math.min(FALLBACK_CONNECT_TIMEOUT_SEC, baseConnectTimeout)
+    : baseConnectTimeout
   const cmDir = resolveSshControlMasterDir(options, false)
   const outerOpts = buildSshBaseOpts(connectTimeout, cmDir)
   return [...outerOpts, '--', hubTarget, 'sh', '-s']
@@ -597,6 +638,7 @@ function makeOfflineHost(params: {
   label: string
   isLocal: boolean
   error: string
+  connectedVia?: string
   attemptedTargets?: string[]
   collectedAt: number
   durationMs: number
@@ -608,6 +650,7 @@ function makeOfflineHost(params: {
     platform: 'unknown',
     online: false,
     error: params.error,
+    connectedVia: params.connectedVia,
     attemptedTargets: params.attemptedTargets,
     collectedAt: params.collectedAt,
     durationMs: params.durationMs,
@@ -740,11 +783,19 @@ export async function probeRemoteHost(
     })
   }
 
-  for (const route of routes) {
+  for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+    const route = routes[routeIdx]
+    const isFallbackRoute = routeIdx > 0
+    const effectiveTimeoutSec = isFallbackRoute
+      ? Math.min(FALLBACK_CONNECT_TIMEOUT_SEC, sshTimeoutSec)
+      : sshTimeoutSec
     attemptedTargets.push(route.display)
-    const execTimeoutMs = Math.max(4000, (sshTimeoutSec + (route.jumpHost ? 6 : 4)) * 1000)
+    const execTimeoutMs = Math.max(4000, (effectiveTimeoutSec + (route.jumpHost ? 6 : 4)) * 1000)
     try {
-      const args = buildSshProbeArgs(route, sshTimeoutSec, resolvedSshOpts)
+      const args = buildSshProbeArgs(route, sshTimeoutSec, {
+        ...resolvedSshOpts,
+        isFallbackRoute
+      })
       const { stdout } = await runner('ssh', args, {
         timeout: execTimeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
@@ -875,7 +926,7 @@ interface HubFetchResult {
   durationMs: number
 }
 
-async function fetchHubCache(
+export async function fetchHubCache(
   candidates: string[],
   sshTimeoutSec: number,
   runner: CommandExecFn,
@@ -892,12 +943,20 @@ async function fetchHubCache(
     controlMasterDir: effectiveCmDir,
     disableControlMaster: !effectiveCmDir
   }
-  const execTimeoutMs = Math.max(2500, Math.min(3500, Math.round(sshTimeoutSec * 500)))
 
-  for (const hub of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const hub = candidates[i]
     if (!isValidSshTarget(hub)) continue
+    const isFallbackRoute = i > 0
+    const baseTimeoutMs = resolveHubCacheTimeoutMs(effectiveCmDir)
+    const execTimeoutMs = isFallbackRoute
+      ? Math.min(baseTimeoutMs, (FALLBACK_CONNECT_TIMEOUT_SEC + 1) * 1000)
+      : baseTimeoutMs
     try {
-      const args = buildSshHubCacheArgs(hub, sshTimeoutSec, resolvedSshOpts)
+      const args = buildSshHubCacheArgs(hub, sshTimeoutSec, {
+        ...resolvedSshOpts,
+        isFallbackRoute
+      })
       const { stdout } = await runner('ssh', args, {
         timeout: execTimeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
@@ -928,11 +987,11 @@ function tryBuildHostFromHubCache(
   hubResult: HubFetchResult,
   now: () => number
 ): HostSnapshot | null {
+  let freshNegative: { connectedVia: string; error: string } | null = null
+
   for (const key of binding.cacheKeys) {
     const entry = hubResult.payload.hosts[key]
-    if (!entry || entry.ok !== true) continue
-    if (typeof entry.stdout !== 'string' || !entry.stdout.trim()) continue
-    if (!Number.isFinite(entry.collectedAt)) continue
+    if (!entry || !Number.isFinite(entry.collectedAt)) continue
 
     // Immune to local <-> hub clock skew: both timestamps come from the hub's own clock
     const ageMs = hubResult.hubNowMs - entry.collectedAt
@@ -941,6 +1000,21 @@ function tryBuildHostFromHubCache(
     const connectedVia = binding.isDirectHub
       ? `${hubResult.hub} · cache`
       : `${hubResult.hub} → ${stripSshUser(key)} · cache`
+
+    if (entry.ok === false) {
+      if (!freshNegative) {
+        const cachedError =
+          typeof entry.error === 'string' && entry.error.trim()
+            ? entry.error.trim()
+            : '节点离线（hub cache）'
+        freshNegative = { connectedVia, error: cachedError }
+      }
+      continue
+    }
+
+    if (entry.ok !== true) continue
+    if (typeof entry.stdout !== 'string' || !entry.stdout.trim()) continue
+
     const collectedAt = now()
     const sec = splitSections(entry.stdout)
     const detectedOs = (sec.OS || '').trim().toLowerCase()
@@ -967,6 +1041,20 @@ function tryBuildHostFromHubCache(
       durationMs: hubResult.durationMs
     })
   }
+
+  if (freshNegative) {
+    return makeOfflineHost({
+      id: spec.id,
+      label: spec.label,
+      isLocal: false,
+      error: freshNegative.error,
+      connectedVia: freshNegative.connectedVia,
+      attemptedTargets: [freshNegative.connectedVia],
+      collectedAt: now(),
+      durationMs: hubResult.durationMs
+    })
+  }
+
   return null
 }
 

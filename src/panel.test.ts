@@ -5,7 +5,7 @@ import { assert, test } from 'orca/testing'
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings for v0.5.0', async () => {
+test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings for v0.5.1', async () => {
   const raw = await readFile(resolve(ROOT_DIR, 'orca-plugin.json'), 'utf8')
   const manifest = JSON.parse(raw) as {
     version: string
@@ -13,7 +13,7 @@ test('orca-plugin.json stays on minimal settings:own capability with exact 5 set
     contributes: { settings: Array<{ key: string }> }
   }
 
-  assert.equal(manifest.version, '0.5.0')
+  assert.equal(manifest.version, '0.5.1')
   assert.deepEqual(manifest.capabilities, [{ kind: 'settings:own' }])
   assert.deepEqual(
     manifest.contributes.settings.map((s) => s.key),
@@ -71,7 +71,12 @@ test('panel implements Plan A Linear declutter architecture and Matte Obsidian d
     'A2 4s 缓存',
     'morphHtml',
     'data-morph-key',
-    'syncLoadingUi'
+    'syncLoadingUi',
+    'SNAPSHOT_STORAGE_KEY',
+    'readCachedSnapshot',
+    'writeCachedSnapshot',
+    'localStorage',
+    'v0.5.1'
   ]) {
     assert.ok(js.includes(token), `panel/app.js should include ${token}`)
   }

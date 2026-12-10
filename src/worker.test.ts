@@ -1,6 +1,9 @@
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { activateWithDeps, OPEN_COMMAND_ID, REFRESH_COMMAND_ID } from './worker'
+import { activateWithDeps, BOOT_POLL_DELAY_MS, getDefaultSnapshotCachePath, OPEN_COMMAND_ID, readDiskSnapshotCache, REFRESH_COMMAND_ID } from './worker'
 import type { BoardSnapshot, PluginSettings } from './types'
 
 const MOCK_MAC_OUT = `===OS===
@@ -90,6 +93,7 @@ test('worker handles resources.snapshot, resources.settings, refresh command, an
       cleanup = activateWithDeps(orca, {
         platform: 'darwin',
         disableBackgroundPolling: true,
+        diskCachePath: null,
         now: () => 1796100000000,
         runner: async (bin, args) => {
           if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
@@ -154,6 +158,7 @@ test('worker maintains per-GPU rolling history to track sustained inefficient du
       cleanup = activateWithDeps(orca, {
         platform: 'darwin',
         disableBackgroundPolling: true,
+        diskCachePath: null,
         now: () => currentNow,
         runner: async (bin) => {
           if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
@@ -210,6 +215,7 @@ test('worker isolates offline remote host without failing local host snapshot', 
       cleanup = activateWithDeps(orca, {
         platform: 'darwin',
         disableBackgroundPolling: true,
+        diskCachePath: null,
         now: () => 1796100000000,
         runner: async (bin) => {
           if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
@@ -253,6 +259,7 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
       cleanup = activateWithDeps(orca, {
         platform: 'darwin',
         disableBackgroundPolling: true,
+        diskCachePath: null,
         now: () => 1796100000000,
         runner: async (bin, args) => {
           if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
@@ -358,6 +365,7 @@ test('worker implements Stale-While-Revalidate on resources.snapshot(force=false
       cleanup = activateWithDeps(orca, {
         platform: 'darwin',
         disableBackgroundPolling: true,
+        diskCachePath: null,
         now: () => currentNow,
         runner: async (bin) => {
           if (bin === '/bin/sh') {
@@ -402,4 +410,146 @@ test('worker implements Stale-While-Revalidate on resources.snapshot(force=false
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('worker persists snapshot atomically to disk cache, warms lastSnapshot on boot, and returns immediately on force=false SWR', async () => {
+  assert.equal(BOOT_POLL_DELAY_MS, 150)
+  assert.ok(getDefaultSnapshotCachePath().endsWith(join('.cache', 'orca-host-resource-board', 'snapshot-v1.json')))
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'hrb-disk-swr-'))
+  const cachePath = join(tempDir, 'snapshot-v1.json')
+  let cleanup1: (() => void) | null = null
+  let cleanup2: (() => void) | null = null
+  let cleanup3: (() => void) | null = null
+
+  try {
+    const settingsObj = {
+      remoteHosts: 'gpu3_ali|gpu3',
+      refreshIntervalSec: 15,
+      sshTimeoutSec: 5,
+      localHostLabel: '',
+      showStatusBar: true
+    }
+
+    // 1. First worker collects snapshot and atomically writes snapshot-v1.json
+    const host1 = mockHost({ capabilities: ['settings:own'], settings: settingsObj })
+    const worker1 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          cleanup1 = activateWithDeps(orca, {
+            platform: 'darwin',
+            disableBackgroundPolling: true,
+            diskCachePath: cachePath,
+            now: () => 1796100000000,
+            runner: async (bin) =>
+              bin === '/bin/sh'
+                ? { stdout: MOCK_MAC_OUT, stderr: '' }
+                : { stdout: MOCK_LINUX_OUT, stderr: '' }
+          })
+        },
+        deactivate() {
+          cleanup1?.()
+        }
+      },
+      { host: host1 }
+    )
+
+    const snap1 = (await worker1.request('resources.snapshot', { force: true })) as BoardSnapshot
+    assert.equal(snap1.collectedAt, 1796100000000)
+    await worker1.deactivate()
+
+    // Confirm atomic write left no .tmp.<pid> files and persisted valid JSON
+    const filesInCacheDir = readdirSync(tempDir)
+    assert.deepEqual(filesInCacheDir, ['snapshot-v1.json'])
+    const persisted = readDiskSnapshotCache(cachePath)
+    assert.ok(persisted !== null)
+    assert.equal(persisted?.snapshot.collectedAt, 1796100000000)
+
+    // 2. Second worker boots fresh -> synchronously warms lastSnapshot -> returns <10ms on force=false while live refresh is gated
+    const gate: { release: (() => void) | null } = { release: null }
+    let liveProbeCalled = 0
+    const host2 = mockHost({ capabilities: ['settings:own'], settings: settingsObj })
+    const worker2 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          cleanup2 = activateWithDeps(orca, {
+            platform: 'darwin',
+            disableBackgroundPolling: true,
+            diskCachePath: cachePath,
+            now: () => 1796100030000, // 30s later -> stale
+            runner: async (bin) => {
+              if (bin === '/bin/sh') {
+                liveProbeCalled++
+                await new Promise<void>((resolve) => {
+                  gate.release = resolve
+                })
+                return { stdout: MOCK_MAC_OUT, stderr: '' }
+              }
+              return { stdout: MOCK_LINUX_OUT, stderr: '' }
+            }
+          })
+        },
+        deactivate() {
+          cleanup2?.()
+        }
+      },
+      { host: host2 }
+    )
+
+    const t0 = Date.now()
+    const instantSnap = (await worker2.request('resources.snapshot', { force: false })) as BoardSnapshot
+    const elapsedMs = Date.now() - t0
+    assert.equal(instantSnap.collectedAt, 1796100000000)
+    assert.equal(instantSnap.hosts.length, 2)
+    assert.ok(elapsedMs < 250, `expected instant disk-warmed SWR return, took ${elapsedMs}ms`)
+
+    // Background async refresh should be triggered because disk snapshot is stale
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(liveProbeCalled, 1)
+    assert.ok(gate.release !== null)
+
+    // Release live refresh -> pushes resources.updated and updates disk snapshot
+    gate.release?.()
+    await new Promise((r) => setTimeout(r, 25))
+    const pushed = worker2.posts.filter((p) => p.event === 'resources.updated')
+    const latest = pushed[pushed.length - 1]?.payload as BoardSnapshot | undefined
+    assert.equal(latest?.collectedAt, 1796100030000)
+    assert.equal(readDiskSnapshotCache(cachePath)?.snapshot.collectedAt, 1796100030000)
+    await worker2.deactivate()
+
+    // 3. Raw snapshot-v1.json without settingsKey still warms and returns immediately while refreshing in background
+    const rawCachePath = join(tempDir, 'raw-snapshot-v1.json')
+    writeFileSync(rawCachePath, JSON.stringify(snap1), 'utf8')
+    let rawRefreshCount = 0
+    const host3 = mockHost({ capabilities: ['settings:own'], settings: settingsObj })
+    const worker3 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          cleanup3 = activateWithDeps(orca, {
+            platform: 'darwin',
+            disableBackgroundPolling: true,
+            diskCachePath: rawCachePath,
+            now: () => 1796100001000,
+            runner: async (bin) => {
+              if (bin === '/bin/sh') rawRefreshCount++
+              return bin === '/bin/sh'
+                ? { stdout: MOCK_MAC_OUT, stderr: '' }
+                : { stdout: MOCK_LINUX_OUT, stderr: '' }
+            }
+          })
+        },
+        deactivate() {
+          cleanup3?.()
+        }
+      },
+      { host: host3 }
+    )
+    const rawInstant = (await worker3.request('resources.snapshot', { force: false })) as BoardSnapshot
+    assert.equal(rawInstant.collectedAt, 1796100000000)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(rawRefreshCount, 1)
+    await worker3.deactivate()
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 })

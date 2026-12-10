@@ -2,6 +2,7 @@
   'use strict'
 
   const REQUEST_TIMEOUT_MS = 20000
+  const SNAPSHOT_STORAGE_KEY = 'hrb.snapshot.v1'
 
   const state = {
     snapshot: null,
@@ -15,6 +16,48 @@
     paused: false,
     watchdogTimer: null,
     lastRenderSig: ''
+  }
+
+  function isUsableSnapshot(snap) {
+    return Boolean(
+      snap &&
+        typeof snap === 'object' &&
+        typeof snap.collectedAt === 'number' &&
+        Number.isFinite(snap.collectedAt) &&
+        Array.isArray(snap.hosts) &&
+        snap.hosts.length > 0
+    )
+  }
+
+  function readCachedSnapshot() {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return null
+      const raw = window.localStorage.getItem(SNAPSHOT_STORAGE_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      const snap =
+        parsed && parsed.schemaVersion === 1 && parsed.snapshot ? parsed.snapshot : parsed
+      return isUsableSnapshot(snap) ? snap : null
+    } catch {
+      return null
+    }
+  }
+
+  function writeCachedSnapshot(snap) {
+    if (!isUsableSnapshot(snap)) return
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return
+      window.localStorage.setItem(
+        SNAPSHOT_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: 1,
+          savedAt: Date.now(),
+          snapshot: snap
+        })
+      )
+    } catch {
+      // ignore storage quota or privacy mode errors
+    }
   }
 
   function escapeHtml(val) {
@@ -345,7 +388,7 @@
         </div>
         <div class="filter-row">
           <span class="filter-meta mono">更新 ${escapeHtml(fmtTime(snap.collectedAt))} · 周期 ${snap.refreshIntervalSec || 15}s</span>
-          <span class="filter-meta mono">v0.5.0</span>
+          <span class="filter-meta mono">v0.5.1</span>
         </div>
       </div>
     `
@@ -1040,6 +1083,7 @@
       if (!state.paused || force || !state.snapshot) {
         state.snapshot = snap
         state.error = null
+        writeCachedSnapshot(snap)
       }
       scheduleWatchdog(snap && snap.refreshIntervalSec)
     } catch (err) {
@@ -1160,6 +1204,7 @@
         if (state.paused) return
         state.snapshot = snap
         state.error = null
+        writeCachedSnapshot(snap)
         if (document.visibilityState !== 'hidden') {
           scheduleWatchdog(snap.refreshIntervalSec)
         }
@@ -1188,5 +1233,10 @@
   }
 
   bindEvents()
+  const cachedSnapshot = readCachedSnapshot()
+  if (cachedSnapshot) {
+    state.snapshot = cachedSnapshot
+    render(true)
+  }
   void fetchSnapshot(false)
 })()

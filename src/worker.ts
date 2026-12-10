@@ -1,4 +1,7 @@
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { access } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
 import { buildStatusBarSummary, clampNumber, GpuHistoryTracker } from './parsers'
@@ -17,6 +20,7 @@ export const REFRESH_COMMAND_ID = 'host-resource-board.refresh'
 
 const PLUGIN_KEY_CANDIDATES = ['aprilvkuo.host-resource-board', 'local.host-resource-board']
 const CACHE_TTL_MS = 4000
+export const BOOT_POLL_DELAY_MS = 150
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   remoteHosts:
@@ -32,6 +36,7 @@ export interface WorkerDeps {
   now?: () => number
   platform?: string
   disableBackgroundPolling?: boolean
+  diskCachePath?: string | null
 }
 
 let activeCleanup: (() => void) | null = null
@@ -93,13 +98,100 @@ function toStrictJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
+interface PersistedSnapshotCache {
+  schemaVersion: 1
+  savedAt: number
+  settingsKey?: string
+  snapshot: BoardSnapshot
+}
+
+export function getDefaultSnapshotCachePath(): string {
+  const override = process.env.HRB_SNAPSHOT_CACHE_PATH
+  if (override && override.trim()) return override.trim()
+  return join(homedir(), '.cache', 'orca-host-resource-board', 'snapshot-v1.json')
+}
+
+export function readDiskSnapshotCache(
+  cachePath: string | null
+): { snapshot: BoardSnapshot; settingsKey: string } | null {
+  if (!cachePath) return null
+  try {
+    const raw = readFileSync(cachePath, 'utf8')
+    if (!raw || !raw.trim()) return null
+    const parsed = JSON.parse(raw) as Partial<PersistedSnapshotCache> & Partial<BoardSnapshot>
+    let candidate: Partial<BoardSnapshot> | undefined
+    let cachedSettingsKey = ''
+    if (
+      parsed &&
+      parsed.schemaVersion === 1 &&
+      parsed.snapshot &&
+      typeof parsed.snapshot === 'object'
+    ) {
+      candidate = parsed.snapshot
+      cachedSettingsKey = typeof parsed.settingsKey === 'string' ? parsed.settingsKey : ''
+    } else if (parsed && Array.isArray(parsed.hosts) && typeof parsed.collectedAt === 'number') {
+      candidate = parsed
+    }
+    if (
+      !candidate ||
+      typeof candidate.collectedAt !== 'number' ||
+      !Number.isFinite(candidate.collectedAt) ||
+      !Array.isArray(candidate.hosts) ||
+      candidate.hosts.length === 0
+    ) {
+      return null
+    }
+    return {
+      snapshot: toStrictJson(candidate as BoardSnapshot),
+      settingsKey: cachedSettingsKey
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeDiskSnapshotCache(
+  cachePath: string | null,
+  snapshot: BoardSnapshot,
+  settingsKeyStr: string,
+  savedAt: number = Date.now()
+): boolean {
+  if (!cachePath) return false
+  if (!snapshot || !Array.isArray(snapshot.hosts) || snapshot.hosts.length === 0) return false
+  if (!snapshot.hosts.some((h) => h.online)) return false
+  const tmpPath = `${cachePath}.tmp.${process.pid}`
+  try {
+    mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 })
+    const payload: PersistedSnapshotCache = {
+      schemaVersion: 1,
+      savedAt,
+      settingsKey: settingsKeyStr,
+      snapshot
+    }
+    writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmpPath, cachePath)
+    return true
+  } catch {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // ignore cleanup errors
+    }
+    return false
+  }
+}
+
 export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): () => void {
   const runner = deps.runner ?? defaultExecRunner
   const now = deps.now ?? Date.now
+  const diskCachePath =
+    deps.diskCachePath !== undefined ? deps.diskCachePath : getDefaultSnapshotCachePath()
+  const warmed = readDiskSnapshotCache(diskCachePath)
 
   let disposed = false
-  let lastSnapshot: BoardSnapshot | null = null
-  let lastSettingsKey = ''
+  let lastSnapshot: BoardSnapshot | null = warmed ? warmed.snapshot : null
+  let lastSettingsKey = warmed ? warmed.settingsKey : ''
+  let warmedFromDisk = Boolean(warmed)
   let lastStatusBarSig = ''
   let inFlight: Promise<BoardSnapshot> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -151,10 +243,16 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
     const settings = await readPluginSettings(orca)
     const nextSettingsKey = settingsKey(settings)
 
-    // Stale-While-Revalidate: return lastSnapshot in 0ms when settings match,
-    // and silently refresh in background if older than CACHE_TTL_MS.
-    if (!force && lastSnapshot && lastSettingsKey === nextSettingsKey) {
-      if (now() - lastSnapshot.collectedAt >= CACHE_TTL_MS && !inFlight && !disposed) {
+    // L1/L2 Stale-While-Revalidate: return lastSnapshot in <10ms when settings match
+    // (or warmed from disk without settingsKey), and silently refresh in background if stale.
+    const canServeSwr =
+      !force &&
+      Boolean(lastSnapshot) &&
+      (lastSettingsKey === nextSettingsKey || (warmedFromDisk && !lastSettingsKey))
+
+    if (canServeSwr && lastSnapshot) {
+      const isStale = !lastSettingsKey || now() - lastSnapshot.collectedAt >= CACHE_TTL_MS
+      if (isStale && !inFlight && !disposed) {
         void collect(true).catch((err) => {
           log(`background revalidate error: ${err instanceof Error ? err.message : String(err)}`)
         })
@@ -175,6 +273,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
         if (!disposed) {
           lastSnapshot = snapshot
           lastSettingsKey = nextSettingsKey
+          warmedFromDisk = false
+          writeDiskSnapshotCache(diskCachePath, snapshot, nextSettingsKey, now())
           await updateStatusBar(snapshot, settings)
           broadcastSnapshot(snapshot)
         }
@@ -259,6 +359,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
   const settingsSub = orca.settings.onDidChange(() => {
     if (disposed) return
     lastSettingsKey = ''
+    warmedFromDisk = false
     void readPluginSettings(orca)
       .then((s) => {
         reschedulePolling(s.refreshIntervalSec)
@@ -280,7 +381,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
         .catch((err) => {
           log(`initial poll error: ${err instanceof Error ? err.message : String(err)}`)
         })
-    }, 150)
+    }, BOOT_POLL_DELAY_MS)
     const timerObj = bootTimer as unknown as { unref?: () => void }
     if (typeof timerObj?.unref === 'function') {
       timerObj.unref()

@@ -1,4 +1,8 @@
 import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { assert, test } from 'orca/testing'
 import {
@@ -21,6 +25,11 @@ import {
   collectBoardSnapshot,
   computeCpuUsageFromTicks,
   defaultExecRunner,
+  fetchHubCache,
+  getSshControlMasterDir,
+  hasActiveControlMasterSocket,
+  HUB_CACHE_COLD_TIMEOUT_MS,
+  HUB_CACHE_HOT_TIMEOUT_MS,
   HUB_CACHE_READ_SCRIPT,
   LINUX_DF_FALLBACK_EXCLUDE_ARGS,
   LINUX_DISK_PROBE_SCRIPT,
@@ -30,7 +39,8 @@ import {
   mapWithConcurrency,
   parseHubCacheOutput,
   probeRemoteHost,
-  REMOTE_DISPATCH_SCRIPT
+  REMOTE_DISPATCH_SCRIPT,
+  resolveHubCacheTimeoutMs
 } from './probes'
 
 const execFileAsync = promisify(execFile)
@@ -1164,27 +1174,46 @@ Filesystem     1024-blocks      Used Available Capacity iused     ifree %iused  
   assert.equal(host.appleGpu?.deviceUtilPct, 15)
 })
 
-test('buildSshProbeArgs and buildSshHubCacheArgs configure short ControlMaster only on outer SSH', () => {
+test('buildSshProbeArgs and buildSshHubCacheArgs configure shared ControlMaster, relaxed keepalive, and fallback timeout cap', () => {
+  const defaultDir = getSshControlMasterDir()
+  if (process.platform !== 'win32') {
+    assert.ok(defaultDir && defaultDir.startsWith('/tmp/orca-ssh-cm-'))
+  }
+
   const directArgs = buildSshProbeArgs(
     { target: 'gpu3_ali', display: 'gpu3_ali' },
     6,
-    { controlMasterDir: '/tmp/hrb-cm-501' }
+    { controlMasterDir: '/tmp/orca-ssh-cm-501' }
   )
   assert.ok(directArgs.includes('ControlMaster=auto'))
-  assert.ok(directArgs.includes('ControlPersist=180'))
-  assert.ok(directArgs.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  assert.ok(directArgs.includes('ControlPersist=300'))
+  assert.ok(directArgs.includes('ControlPath=/tmp/orca-ssh-cm-501/%C'))
+  assert.ok(directArgs.includes('ServerAliveInterval=15'))
+  assert.ok(directArgs.includes('ServerAliveCountMax=3'))
+  assert.ok(directArgs.includes('ConnectTimeout=6'))
   assert.deepEqual(directArgs.slice(-3), ['gpu3_ali', 'sh', '-s'])
+
+  const fallbackDirectArgs = buildSshProbeArgs(
+    { target: 'gpu3', display: 'gpu3' },
+    8,
+    { controlMasterDir: '/tmp/orca-ssh-cm-501', isFallbackRoute: true }
+  )
+  assert.ok(fallbackDirectArgs.includes('ConnectTimeout=4'))
 
   const jumpArgs = buildSshProbeArgs(
     { jumpHost: 'gpu3_ali', target: 'guohongjie@172.28.4.52', display: 'gpu3_ali → 172.28.4.52' },
     6,
-    { controlMasterDir: '/tmp/hrb-cm-501' }
+    { controlMasterDir: '/tmp/orca-ssh-cm-501' }
   )
   const innerSshIdx = jumpArgs.indexOf('ssh')
   assert.ok(innerSshIdx > 0)
   const outerSlice = jumpArgs.slice(0, innerSshIdx)
   const innerSlice = jumpArgs.slice(innerSshIdx)
-  assert.ok(outerSlice.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  assert.ok(outerSlice.includes('ControlPath=/tmp/orca-ssh-cm-501/%C'))
+  assert.ok(outerSlice.includes('ControlPersist=300'))
+  assert.ok(outerSlice.includes('ServerAliveInterval=15'))
+  assert.ok(innerSlice.includes('ServerAliveInterval=15'))
+  assert.ok(innerSlice.includes('ServerAliveCountMax=3'))
   assert.equal(innerSlice.some((a) => a.startsWith('ControlPath=')), false)
 
   const disabledArgs = buildSshProbeArgs(
@@ -1194,9 +1223,89 @@ test('buildSshProbeArgs and buildSshHubCacheArgs configure short ControlMaster o
   )
   assert.equal(disabledArgs.includes('ControlMaster=auto'), false)
 
-  const hubArgs = buildSshHubCacheArgs('gpu3_ali', 6, { controlMasterDir: '/tmp/hrb-cm-501' })
-  assert.ok(hubArgs.includes('ControlPath=/tmp/hrb-cm-501/%C'))
+  const hubArgs = buildSshHubCacheArgs('gpu3_ali', 6, { controlMasterDir: '/tmp/orca-ssh-cm-501' })
+  assert.ok(hubArgs.includes('ControlPath=/tmp/orca-ssh-cm-501/%C'))
+  assert.ok(hubArgs.includes('ControlPersist=300'))
+  assert.ok(hubArgs.includes('ServerAliveInterval=15'))
+  assert.ok(hubArgs.includes('ServerAliveCountMax=3'))
+  assert.ok(hubArgs.includes('ConnectTimeout=6'))
   assert.deepEqual(hubArgs.slice(-3), ['gpu3_ali', 'sh', '-s'])
+
+  const fallbackHubArgs = buildSshHubCacheArgs('gpu3', 6, {
+    controlMasterDir: '/tmp/orca-ssh-cm-501',
+    isFallbackRoute: true
+  })
+  assert.ok(fallbackHubArgs.includes('ConnectTimeout=4'))
+})
+
+test('fetchHubCache uses 8000ms cold timeout without socket, 4000ms hot timeout with socket, and caps fallback hub route', async () => {
+  const cmDir = mkdtempSync(join(tmpdir(), 'orca-ssh-cm-test-'))
+  const sockPath = join(cmDir, 'abc123sock')
+  const server = createServer()
+
+  try {
+    // 1. Cold connect: empty dir -> no active socket -> 8000ms timeout on primary
+    assert.equal(hasActiveControlMasterSocket(cmDir), false)
+    assert.equal(resolveHubCacheTimeoutMs(cmDir), HUB_CACHE_COLD_TIMEOUT_MS)
+    assert.equal(HUB_CACHE_COLD_TIMEOUT_MS, 8000)
+    assert.equal(HUB_CACHE_HOT_TIMEOUT_MS, 4000)
+
+    const coldTimeouts: number[] = []
+    const coldConnectTimeouts: string[] = []
+    await fetchHubCache(
+      ['gpu3_ali', 'gpu3'],
+      6,
+      async (_bin, args, opts) => {
+        coldTimeouts.push(opts.timeout)
+        const ct = args.find((a) => a.startsWith('ConnectTimeout=')) || ''
+        coldConnectTimeouts.push(ct)
+        throw new Error('simulated fail')
+      },
+      () => 1796100000000,
+      { controlMasterDir: cmDir }
+    )
+    assert.deepEqual(coldTimeouts, [8000, 5000])
+    assert.deepEqual(coldConnectTimeouts, ['ConnectTimeout=6', 'ConnectTimeout=4'])
+
+    // 2. Hot reuse: active Unix socket present -> 4000ms timeout on primary
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(sockPath, () => resolve())
+    })
+    assert.equal(hasActiveControlMasterSocket(cmDir), true)
+    assert.equal(resolveHubCacheTimeoutMs(cmDir), HUB_CACHE_HOT_TIMEOUT_MS)
+
+    const hotTimeouts: number[] = []
+    const hubNowMs = 1796100000000
+    const hotRes = await fetchHubCache(
+      ['gpu3_ali', 'gpu3'],
+      6,
+      async (_bin, _args, opts) => {
+        hotTimeouts.push(opts.timeout)
+        return {
+          stdout: `===HRB_HUB_NOW_MS===\n${hubNowMs}\n===HRB_HUB_CACHE_JSON===\n${JSON.stringify({
+            schemaVersion: 1,
+            generatedAt: hubNowMs - 100,
+            hosts: {}
+          })}`,
+          stderr: ''
+        }
+      },
+      () => hubNowMs,
+      { controlMasterDir: cmDir }
+    )
+    assert.ok(hotRes !== null)
+    assert.deepEqual(hotTimeouts, [4000])
+  } finally {
+    await new Promise<void>((resolve) => {
+      if (server.listening) {
+        server.close(() => resolve())
+      } else {
+        resolve()
+      }
+    })
+    rmSync(cmDir, { recursive: true, force: true })
+  }
 })
 
 test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew and falls back per-host on stale/missing entries', async () => {
@@ -1277,7 +1386,8 @@ test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew an
   assert.equal(snapA.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16 · cache')
   assert.equal(snapA.hosts[2].nvidiaGpus?.length, 6)
 
-  // Case B: gpu52 is stale (>30s) and gpu16 is ok=false -> only those 2 fall back to live SSH
+  // Case B: gpu52 is stale (>30s) -> falls back to live SSH;
+  // gpu16 is fresh negative cache (ok=false, No route to host) -> trusted directly as offline without live SSH fallback!
   const liveTargetsB: string[] = []
   const snapB = await collectBoardSnapshot(
     defaultSettings,
@@ -1303,9 +1413,9 @@ test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew an
               },
               'root@172.28.4.16': {
                 collectedAt: hubNowMs - 1000,
-                durationMs: 5000,
+                durationMs: 3000,
                 ok: false,
-                error: 'timeout',
+                error: 'ssh: connect to host 172.28.4.16 port 22: No route to host',
                 stdout: ''
               }
             }),
@@ -1315,6 +1425,58 @@ test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew an
         assert.equal(opts.input, REMOTE_DISPATCH_SCRIPT)
         const target = args[args.length - 3]
         liveTargetsB.push(target)
+        return {
+          stdout: SAMPLE_GPU52_OUTPUT,
+          stderr: ''
+        }
+      }
+      return { stdout: '', stderr: '' }
+    },
+    localSkewedNow,
+    'darwin',
+    { disableControlMaster: true }
+  )
+
+  assert.equal(snapB.hosts[1].connectedVia, 'gpu3_ali · cache')
+  assert.equal(snapB.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52')
+  assert.equal(snapB.hosts[3].online, false)
+  assert.equal(snapB.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16 · cache')
+  assert.equal(snapB.hosts[3].error, 'ssh: connect to host 172.28.4.16 port 22: No route to host')
+  assert.ok(snapB.hosts[3].alerts.length > 0)
+  assert.deepEqual(liveTargetsB, ['guohongjie@172.28.4.52'])
+
+  // Case B2: stale negative cache (>30s) and missing host entry STILL fall back to live SSH
+  const liveTargetsB2: string[] = []
+  const snapB2 = await collectBoardSnapshot(
+    defaultSettings,
+    async (bin, args, opts) => {
+      if (bin === '/bin/sh') return { stdout: SAMPLE_MAC_OUTPUT, stderr: '' }
+      if (bin === 'ssh') {
+        if (opts.input === HUB_CACHE_READ_SCRIPT) {
+          return {
+            stdout: makeHubOutput({
+              local: {
+                collectedAt: hubNowMs - 2000,
+                durationMs: 300,
+                ok: true,
+                error: null,
+                stdout: SAMPLE_LINUX_OUTPUT
+              },
+              // gpu52 missing completely
+              'root@172.28.4.16': {
+                collectedAt: hubNowMs - 45000, // stale negative cache > 30s
+                durationMs: 3000,
+                ok: false,
+                error: 'No route to host',
+                stdout: ''
+              }
+            }),
+            stderr: ''
+          }
+        }
+        assert.equal(opts.input, REMOTE_DISPATCH_SCRIPT)
+        const target = args[args.length - 3]
+        liveTargetsB2.push(target)
         return {
           stdout:
             target === 'guohongjie@172.28.4.52'
@@ -1329,11 +1491,9 @@ test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew an
     'darwin',
     { disableControlMaster: true }
   )
-
-  assert.equal(snapB.hosts[1].connectedVia, 'gpu3_ali · cache')
-  assert.equal(snapB.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52')
-  assert.equal(snapB.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16')
-  assert.deepEqual(liveTargetsB.sort(), ['guohongjie@172.28.4.52', 'root@172.28.4.16'])
+  assert.equal(snapB2.hosts[2].online, true)
+  assert.equal(snapB2.hosts[3].online, true)
+  assert.deepEqual(liveTargetsB2.sort(), ['guohongjie@172.28.4.52', 'root@172.28.4.16'])
 
   // Case C: Primary hub gpu3_ali fails SSH -> falls back to secondary hub gpu3 cache
   const hubAttemptsC: string[] = []

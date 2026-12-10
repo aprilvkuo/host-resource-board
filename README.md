@@ -97,6 +97,11 @@ The daemon (`scripts/hrb-cache-daemon.py`) uses only the Python 3 standard libra
 
 ## Changelog
 
+### v0.5.1
+- **Shared SSH ControlMaster & Resilient Keepalive**: Switched SSH ControlMaster socket directory to `/tmp/orca-ssh-cm-<uid>/%C` (`ControlPersist=300`) with relaxed `ServerAliveInterval=15` / `ServerAliveCountMax=3`, and capped non-primary fallback route `ConnectTimeout` to `4s`.
+- **Cold/Hot Hub Cache Timeout & Fresh Negative Cache**: Relaxed `fetchHubCache()` timeout to `8s` on cold connect (no active socket) while keeping `4s` on hot socket reuse; trusted fresh negative entries (`ok: false`, `ageMs <= 30s`) directly from `cluster-v1.json` without falling back to live 2-hop SSH probes.
+- **3-Tier SWR Instant Open**: Added atomic L2 disk snapshot caching (`~/.cache/orca-host-resource-board/snapshot-v1.json`) with synchronous worker boot warm-up, L3 panel `localStorage` pre-render with Keyed DOM morphing, and `150ms` staggered background boot polling.
+
 ### v0.5.0
 - Redesigned sidebar panel UI into **Plan A · Linear Minimal One-Screen List** with the **Matte Obsidian Dark Design System** (`#0B0C0E` canvas, `#121417` / `#181A1F` surfaces, `#0E1013` inset detail drawers, 1px hairline borders, zero heavy shadows, tabular monospace alignment, and crisp Light mode parity).
 - Collapsed top chrome to 2 minimal layers: single-line header (`集群算力监控` + live status dot + collection latency/A2 badge + collapsible `筛选` drawer + `↻` refresh button) and a Linear Status-style matte schedulability banner (`■ N / 36 卡可调度`).
