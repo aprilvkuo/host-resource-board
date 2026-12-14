@@ -498,6 +498,9 @@ export interface ParsedMacVmStat {
   wiredBytes: number
   compressedBytes: number
   freeBytes: number
+  availableBytes?: number
+  buffCacheBytes?: number
+  hasActivityMonitorBreakdown: boolean
   effectiveTotalBytes: number
 }
 
@@ -516,6 +519,9 @@ export function parseMacVmStat(vmStatText: string, totalMemBytes: number): Parse
   const specPages = readPages('Pages speculative')
   const activePages = readPages('Pages active')
   const inactivePages = readPages('Pages inactive')
+  const purgeablePages = readPages('Pages purgeable')
+  const fileBackedPages = readPages('File-backed pages')
+  const anonPages = readPages('Anonymous pages')
   const wiredPages = readPages('Pages wired down')
   const compPages = readPages('Pages occupied by compressor')
 
@@ -523,6 +529,8 @@ export function parseMacVmStat(vmStatText: string, totalMemBytes: number): Parse
     freePages === 0 &&
     activePages === 0 &&
     inactivePages === 0 &&
+    anonPages === 0 &&
+    fileBackedPages === 0 &&
     wiredPages === 0 &&
     compPages === 0
   ) {
@@ -534,11 +542,39 @@ export function parseMacVmStat(vmStatText: string, totalMemBytes: number): Parse
   const freeBytes = (freePages + specPages) * pageSize
   const accountedBytes =
     (activePages + inactivePages + wiredPages + compPages + freePages + specPages) * pageSize
-  const effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : accountedBytes
-  const usedBytes =
-    effectiveTotalBytes > 0
-      ? Math.max(0, effectiveTotalBytes - freeBytes)
-      : (activePages + inactivePages + wiredPages + compPages) * pageSize
+  const modernAccountedBytes =
+    (anonPages + fileBackedPages + wiredPages + compPages + freePages + specPages) * pageSize
+  const effectiveTotalBytes =
+    totalMemBytes > 0 ? totalMemBytes : Math.max(accountedBytes, modernAccountedBytes)
+
+  // Match macOS Activity Monitor "Memory Used" = App Memory (Anonymous - purgeable) + Wired + Compressed,
+  // excluding reclaimable File-backed page cache so unified memory aligns with Linux MemAvailable semantics.
+  const hasActivityMonitorBreakdown = anonPages > 0 || fileBackedPages > 0
+  let usedBytes: number
+  let availableBytes: number | undefined
+  let buffCacheBytes: number | undefined
+
+  if (anonPages > 0) {
+    const appPages = Math.max(0, anonPages - purgeablePages)
+    const rawUsedBytes = (appPages + wiredPages + compPages) * pageSize
+    usedBytes = effectiveTotalBytes > 0 ? Math.min(effectiveTotalBytes, rawUsedBytes) : rawUsedBytes
+    buffCacheBytes = (fileBackedPages + purgeablePages) * pageSize
+    availableBytes = effectiveTotalBytes > 0 ? Math.max(0, effectiveTotalBytes - usedBytes) : freeBytes + buffCacheBytes
+  } else if (fileBackedPages > 0) {
+    buffCacheBytes = (fileBackedPages + purgeablePages) * pageSize
+    const rawUsedBytes =
+      effectiveTotalBytes > 0
+        ? Math.max(0, effectiveTotalBytes - freeBytes - buffCacheBytes)
+        : Math.max(0, (activePages + inactivePages + wiredPages + compPages - fileBackedPages - purgeablePages) * pageSize)
+    usedBytes = rawUsedBytes
+    availableBytes = effectiveTotalBytes > 0 ? Math.max(0, effectiveTotalBytes - usedBytes) : freeBytes + buffCacheBytes
+  } else {
+    // Legacy/minimal vm_stat output without Anonymous/File-backed counters
+    usedBytes =
+      effectiveTotalBytes > 0
+        ? Math.max(0, effectiveTotalBytes - freeBytes)
+        : (activePages + inactivePages + wiredPages + compPages) * pageSize
+  }
 
   return {
     pageSize,
@@ -546,6 +582,9 @@ export function parseMacVmStat(vmStatText: string, totalMemBytes: number): Parse
     wiredBytes,
     compressedBytes,
     freeBytes,
+    availableBytes,
+    buffCacheBytes,
+    hasActivityMonitorBreakdown,
     effectiveTotalBytes
   }
 }
@@ -616,18 +655,30 @@ export function parseMacProbeOutput(
     loadAvg
   }
 
-  // Parse PhysMem: prefer legacy `===TOP===` PhysMem when present, else fast `===VM_STAT===`
+  // Parse memory: prefer Activity-Monitor-accurate `===VM_STAT===` (excluding reclaimable file cache)
+  // when modern vm_stat counters are present; otherwise fall back to `===TOP===` PhysMem or minimal vm_stat.
   const physLines = topLines.filter((l) => /PhysMem:/i.test(l))
   const lastPhysLine = physLines[physLines.length - 1] || ''
   const physMatch = lastPhysLine.match(
     /PhysMem:\s*([0-9.]+[KMGT]?)\s*used\s*\(([^)]+)\),\s*([0-9.]+[KMGT]?)\s*unused/i
   )
+  const vmStat = parseMacVmStat(sec.VM_STAT || '', totalMemBytes)
   let usedBytes = 0
   let wiredBytes = 0
   let compressedBytes = 0
   let freeBytes = 0
+  let availableBytes: number | undefined
+  let buffCacheBytes: number | undefined
   let effectiveTotalBytes = totalMemBytes
-  if (physMatch) {
+  if (vmStat && vmStat.hasActivityMonitorBreakdown) {
+    usedBytes = vmStat.usedBytes
+    wiredBytes = vmStat.wiredBytes
+    compressedBytes = vmStat.compressedBytes
+    freeBytes = vmStat.freeBytes
+    availableBytes = vmStat.availableBytes
+    buffCacheBytes = vmStat.buffCacheBytes
+    effectiveTotalBytes = vmStat.effectiveTotalBytes
+  } else if (physMatch) {
     usedBytes = parseSizeToBytes(physMatch[1])
     const detail = physMatch[2]
     const wiredM = detail.match(/([0-9.]+[KMGT]?)\s*wired/i)
@@ -636,15 +687,14 @@ export function parseMacProbeOutput(
     if (compM) compressedBytes = parseSizeToBytes(compM[1])
     freeBytes = parseSizeToBytes(physMatch[3])
     effectiveTotalBytes = totalMemBytes > 0 ? totalMemBytes : usedBytes + freeBytes
-  } else {
-    const vmStat = parseMacVmStat(sec.VM_STAT || '', totalMemBytes)
-    if (vmStat) {
-      usedBytes = vmStat.usedBytes
-      wiredBytes = vmStat.wiredBytes
-      compressedBytes = vmStat.compressedBytes
-      freeBytes = vmStat.freeBytes
-      effectiveTotalBytes = vmStat.effectiveTotalBytes
-    }
+  } else if (vmStat) {
+    usedBytes = vmStat.usedBytes
+    wiredBytes = vmStat.wiredBytes
+    compressedBytes = vmStat.compressedBytes
+    freeBytes = vmStat.freeBytes
+    availableBytes = vmStat.availableBytes
+    buffCacheBytes = vmStat.buffCacheBytes
+    effectiveTotalBytes = vmStat.effectiveTotalBytes
   }
   if (effectiveTotalBytes > 0 && usedBytes > effectiveTotalBytes) {
     usedBytes = Math.max(0, effectiveTotalBytes - freeBytes)
@@ -668,9 +718,11 @@ export function parseMacProbeOutput(
     usedBytes,
     usedPct,
     freeBytes,
+    availableBytes,
     availablePct: pressureFreePct,
     wiredBytes,
     compressedBytes,
+    buffCacheBytes,
     pressureFreePct,
     swapTotalBytes,
     swapUsedBytes,
