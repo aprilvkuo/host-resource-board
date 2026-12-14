@@ -167,6 +167,8 @@ export const MAC_PROBE_SCRIPT = [
   'sysctl -n kern.boottime 2>/dev/null || echo ""',
   'echo "===PRESSURE==="',
   'memory_pressure -Q 2>/dev/null || true',
+  'echo "===VM_STAT==="',
+  'vm_stat 2>/dev/null || true',
   'echo "===TOP==="',
   'top -l 2 -n 0 -s 1 2>/dev/null | grep -E "CPU usage:|PhysMem:|Load Avg:" || true',
   'echo "===GPU==="',

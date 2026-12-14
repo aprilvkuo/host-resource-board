@@ -36,6 +36,7 @@ import {
   LINUX_LOCAL_MOUNTS_AWK,
   LINUX_PROBE_SCRIPT,
   MAC_FAST_PROBE_SCRIPT,
+  MAC_PROBE_SCRIPT,
   mapWithConcurrency,
   parseHubCacheOutput,
   probeRemoteHost,
@@ -1172,6 +1173,79 @@ Filesystem     1024-blocks      Used Available Capacity iused     ifree %iused  
   assert.equal(host.memory?.freeBytes, 32768 * 16384)
   assert.equal(host.memory?.pressureFreePct, 52)
   assert.equal(host.appleGpu?.deviceUtilPct, 15)
+})
+
+test('parseMacVmStat and parseMacProbeOutput exclude reclaimable File-backed cache to match Activity Monitor', () => {
+  assert.ok(MAC_PROBE_SCRIPT.includes('vm_stat'))
+
+  const m4VmStat = `
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    56581.
+Pages active:                                 320000.
+Pages inactive:                               470000.
+Pages speculative:                              2000.
+Pages wired down:                              99580.
+Pages purgeable:                                5741.
+File-backed pages:                            474386.
+Anonymous pages:                              322295.
+Pages occupied by compressor:                  60935.
+`
+  const total16G = 17179869184
+  const parsed = parseMacVmStat(m4VmStat, total16G)
+  assert.ok(parsed !== null)
+  assert.equal(parsed?.hasActivityMonitorBreakdown, true)
+  const expectedUsed = (322295 - 5741 + 99580 + 60935) * 16384
+  assert.equal(parsed?.usedBytes, expectedUsed)
+  assert.equal(parsed?.buffCacheBytes, (474386 + 5741) * 16384)
+  assert.equal(parsed?.availableBytes, total16G - expectedUsed)
+
+  // Remote SSH MAC_PROBE_SCRIPT output includes both TOP (inflated PhysMem) and VM_STAT:
+  // parseMacProbeOutput should prefer VM_STAT Activity Monitor breakdown (~45.5%) while keeping TOP CPU.
+  const remoteMacOutput = `===OS===
+Darwin
+===SYS===
+Mac-mini-M4.local
+Mac16,10
+Apple M4
+10
+${total16G}
+===LOAD===
+{ 2.03 1.80 1.65 }
+===SWAP===
+total = 1024.00M  used = 30.00M  free = 994.00M  (encrypted)
+===UPTIME===
+{ sec = 1796000000, usec = 0 } Tue Dec  1 00:00:00 2026
+===PRESSURE===
+System-wide memory free percentage: 83%
+===VM_STAT===
+${m4VmStat}
+===TOP===
+CPU usage: 3.1% user, 1.2% sys, 95.7% idle
+PhysMem: 15G used (1570M wired, 957M compressor), 1G unused.
+===GPU===
+      "PerformanceStatistics" = {"Alloc system memory"=553648128,"Tiler Utilization %"=0,"Renderer Utilization %"=0,"Device Utilization %"=0,"In use system memory"=89128960}
+      "model" = "Apple M4"
+      "gpu-core-count" = 10
+===DISK===
+Filesystem     1024-blocks      Used Available Capacity iused     ifree %iused  Mounted on
+/dev/disk3s5     239362496 156237824  45927628    78% 2506224 378152240    1%   /System/Volumes/Data
+===PS_MEM===
+===PS_CPU===
+`
+  const host = parseMacProbeOutput(remoteMacOutput, {
+    id: 'm4a',
+    labelOverride: 'M4a',
+    isLocal: false,
+    connectedVia: 'm4a',
+    collectedAt: 1796100000000,
+    durationMs: 120
+  })
+  assert.equal(host.cpu?.usagePct, 4.3)
+  assert.equal(host.memory?.usedBytes, expectedUsed)
+  assert.equal(host.memory?.usedPct, 45.5)
+  assert.equal(host.memory?.buffCacheBytes, (474386 + 5741) * 16384)
+  assert.equal(host.memory?.availableBytes, total16G - expectedUsed)
+  assert.equal(host.memory?.pressureFreePct, 83)
 })
 
 test('buildSshProbeArgs and buildSshHubCacheArgs configure shared ControlMaster, relaxed keepalive, and fallback timeout cap', () => {
