@@ -25,10 +25,12 @@ from typing import Any
 
 DEFAULT_HOSTS = (
     "local,"
+    "root@172.27.128.224,"
     "guohongjie@172.28.4.52,"
     "root@172.28.4.16,"
-    "root@172.27.128.224,"
-    "guohongjie@172.28.4.81"
+    "guohongjie@172.28.4.81,"
+    "guohongjie@172.28.4.11,"
+    "guohongjie@172.28.4.70"
 )
 
 SAFE_SSH_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -423,7 +425,9 @@ class ClusterCacheDaemon:
                 raise
             os.replace(tmp_path, self.cache_path)
 
-    def _host_loop(self, target: str) -> None:
+    def _host_loop(self, target: str, start_delay_sec: float = 0.0) -> None:
+        if start_delay_sec > 0 and self.stop_event.wait(start_delay_sec):
+            return
         while not self.stop_event.is_set():
             tick_start = time.monotonic()
             try:
@@ -463,10 +467,12 @@ class ClusterCacheDaemon:
 
     def run_forever(self) -> None:
         threads: list[threading.Thread] = []
-        for target in self.hosts:
+        for idx, target in enumerate(self.hosts):
+            # Gentle 150ms stagger avoids simultaneous cold SSH handshakes across 6+ intranet nodes
+            delay_sec = 0.0 if target == "local" else min(1.5, idx * 0.15)
             t = threading.Thread(
                 target=self._host_loop,
-                args=(target,),
+                args=(target, delay_sec),
                 name=f"probe-{target}",
                 daemon=True,
             )

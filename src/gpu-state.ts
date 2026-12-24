@@ -1,5 +1,8 @@
 import type {
   BoardSnapshot,
+  GpuPoolCanonicalHost,
+  GpuPoolSummary,
+  HostGpuPoolSummary,
   HostSnapshot,
   NvidiaGpuMetrics,
   NvidiaGpuState,
@@ -283,6 +286,324 @@ export function formatGpuDistribution(counts: NvidiaGpuStateCounts): string {
   return parts.length > 0 ? parts.join(' · ') : '无 GPU'
 }
 
+
+export interface GpuPoolHostIdentity {
+  id?: string
+  label?: string
+  hostname?: string
+  platform?: string
+  isLocal?: boolean
+  connectedVia?: string
+  attemptedTargets?: string[]
+}
+
+export interface GpuPoolPolicyDecision {
+  canonicalHost: GpuPoolCanonicalHost
+  poolSchedulable: boolean
+  poolPolicyLabel: string
+  poolPolicyReason: string
+}
+
+const GPU3_SCHEDULABLE_INDICES = new Set<number>([0, 1, 4, 5, 6, 7])
+const GPU3_EXCLUDED_INDICES = new Set<number>([2, 3])
+const GPU224_SCHEDULABLE_INDICES = new Set<number>([0, 2, 3, 4, 5])
+const GPU224_EXCLUDED_INDICES = new Set<number>([1])
+
+const EXPLICIT_MONITOR_ONLY_HOSTNAMES = new Set<string>([
+  'ucloud-wlcb-gpu-011',
+  'ucloud-wlcb-gpu-070',
+  'ucloud-wlcb-gpu-016',
+  'ucloud-wlcb-gpu-081',
+  'ucloud-wlcb-gpu-052',
+  'gpu11',
+  'gpu70',
+  'gpu16',
+  'gpu81',
+  'gpu52',
+  'jetson_16',
+  'jetson-16'
+])
+
+const EXPLICIT_MONITOR_ONLY_IPS = new Set<string>([
+  '172.28.4.11',
+  '172.28.4.70',
+  '172.28.4.16',
+  '172.28.4.81',
+  '172.28.4.52'
+])
+
+function extractDestinationTarget(route: string | undefined): { hasJump: boolean; dest: string } {
+  if (!route) return { hasJump: false, dest: '' }
+  const cleaned = route.replace(/\s*·\s*cache$/i, '').trim()
+  const arrowIdx = cleaned.lastIndexOf('→')
+  const gtIdx = cleaned.lastIndexOf('>')
+  const sepIdx = Math.max(arrowIdx, gtIdx)
+  const hasJump = sepIdx >= 0
+  const rawDest = (hasJump ? cleaned.slice(sepIdx + 1) : cleaned).trim()
+  const atIdx = rawDest.lastIndexOf('@')
+  const hostPart = (atIdx >= 0 ? rawDest.slice(atIdx + 1) : rawDest).trim().toLowerCase()
+  return { hasJump, dest: hostPart }
+}
+
+/**
+ * Resolves whether a Linux NVIDIA host belongs to the GPU pool schedulable whitelist
+ * (`gpu3` or `gpu224`). Strictly ignores non-Linux hosts (e.g. macOS `id: 'local'`),
+ * rejects arbitrary non-pool destination hostnames, and never maps generic `local`
+ * to `gpu3` unless hostname explicitly confirms `gpu3`.
+ */
+export function resolveGpuPoolHostKey(host: GpuPoolHostIdentity): GpuPoolCanonicalHost {
+  if (host.platform !== 'linux') return null
+
+  const normHostname = (host.hostname || '').trim().toLowerCase()
+  const normId = (host.id || '').trim().toLowerCase()
+  const remoteId = normId.startsWith('remote:') ? normId.slice(7).trim() : ''
+  const normLabel = (host.label || '').trim().toLowerCase()
+
+  const viaInfo = extractDestinationTarget(host.connectedVia)
+  const attemptedDests = (host.attemptedTargets || []).map((t) => extractDestinationTarget(t))
+  const allDests = [viaInfo.dest, ...attemptedDests.map((d) => d.dest)].filter(Boolean)
+  const hasJump = viaInfo.hasJump || attemptedDests.some((d) => d.hasJump)
+
+  // Explicit monitor-only hosts take absolute precedence (fail-closed)
+  if (EXPLICIT_MONITOR_ONLY_HOSTNAMES.has(normHostname)) return null
+  if (allDests.some((d) => EXPLICIT_MONITOR_ONLY_IPS.has(d))) return null
+
+  const gpu224SafeDest =
+    allDests.length === 0 || allDests.every((d) => d === '172.27.128.224' || d === 'gpu224')
+  const gpu3SafeDest =
+    allDests.length === 0 ||
+    allDests.every((d) => d === 'gpu3' || d === 'gpu3_ali' || d === 'local')
+
+  // Match gpu224 (172.27.128.224; real hostname may be e.g. m7-model-gpu16)
+  if (
+    allDests.includes('172.27.128.224') ||
+    normHostname === '172.27.128.224' ||
+    normHostname === 'gpu224'
+  ) {
+    return 'gpu224'
+  }
+  if (gpu224SafeDest && (remoteId === 'gpu224' || normLabel === 'gpu224')) {
+    return 'gpu224'
+  }
+
+  // Match gpu3 (ucloud-wlcb-gpu-003)
+  if (normHostname === 'ucloud-wlcb-gpu-003' || normHostname === 'gpu3') {
+    return 'gpu3'
+  }
+  if (
+    !hasJump &&
+    gpu3SafeDest &&
+    (viaInfo.dest === 'gpu3' ||
+      viaInfo.dest === 'gpu3_ali' ||
+      remoteId === 'gpu3' ||
+      normLabel === 'gpu3')
+  ) {
+    return 'gpu3'
+  }
+
+  return null
+}
+
+/**
+ * Checks whether an offline remote host entry corresponds to a configured schedulable pool host
+ * (`gpu3` or `gpu224`), so UI/status bar can report outage instead of claiming monitor-only.
+ */
+export function isOfflinePoolHost(host: GpuPoolHostIdentity): boolean {
+  if (host.isLocal || host.platform === 'macos') return false
+  return resolveGpuPoolHostKey({ ...host, platform: 'linux' }) !== null
+}
+
+export function resolveGpuPoolPolicy(
+  host: GpuPoolHostIdentity,
+  gpuIndex: number
+): GpuPoolPolicyDecision {
+  const canonicalHost = resolveGpuPoolHostKey(host)
+  const idx = Number.isInteger(gpuIndex) ? gpuIndex : -1
+
+  if (canonicalHost === 'gpu3') {
+    if (GPU3_SCHEDULABLE_INDICES.has(idx)) {
+      return {
+        canonicalHost,
+        poolSchedulable: true,
+        poolPolicyLabel: '可支配',
+        poolPolicyReason: 'GPU 池白名单 · 允许发起新任务'
+      }
+    }
+    if (GPU3_EXCLUDED_INDICES.has(idx)) {
+      return {
+        canonicalHost,
+        poolSchedulable: false,
+        poolPolicyLabel: '禁排',
+        poolPolicyReason: 'gpu3:2,3 禁排 · 仅监控不调度'
+      }
+    }
+    return {
+      canonicalHost,
+      poolSchedulable: false,
+      poolPolicyLabel: '仅监控',
+      poolPolicyReason: '未在白名单内 · 仅监控不调度'
+    }
+  }
+
+  if (canonicalHost === 'gpu224') {
+    if (GPU224_SCHEDULABLE_INDICES.has(idx)) {
+      return {
+        canonicalHost,
+        poolSchedulable: true,
+        poolPolicyLabel: '可支配',
+        poolPolicyReason: 'GPU 池白名单 · 允许发起新任务'
+      }
+    }
+    if (GPU224_EXCLUDED_INDICES.has(idx)) {
+      return {
+        canonicalHost,
+        poolSchedulable: false,
+        poolPolicyLabel: '常驻 Qwen4',
+        poolPolicyReason: 'gpu224:1 常驻 Qwen4 推理 · 禁排仅监控'
+      }
+    }
+    return {
+      canonicalHost,
+      poolSchedulable: false,
+      poolPolicyLabel: '仅监控',
+      poolPolicyReason: '未在白名单内 · 仅监控不调度'
+    }
+  }
+
+  return {
+    canonicalHost: null,
+    poolSchedulable: false,
+    poolPolicyLabel: '仅监控',
+    poolPolicyReason: '整机仅监控不调度 · 禁止发起新任务'
+  }
+}
+
+export function summarizeHostGpuPool(host: HostSnapshot): HostGpuPoolSummary | undefined {
+  const gpus = host.nvidiaGpus
+  if (!host.online || !gpus || gpus.length === 0) return undefined
+
+  const canonicalHost = resolveGpuPoolHostKey(host)
+  let schedulableTotal = 0
+  let schedulableIdle = 0
+  let schedulableInefficient = 0
+  let schedulableShareable = 0
+  let schedulableHighLoad = 0
+  let schedulableSaturated = 0
+
+  for (const g of gpus) {
+    if (g.poolSchedulable !== true) continue
+    schedulableTotal++
+    switch (g.state) {
+      case 'idle':
+        schedulableIdle++
+        break
+      case 'inefficient':
+        schedulableInefficient++
+        break
+      case 'shareable':
+        schedulableShareable++
+        break
+      case 'high_load':
+        schedulableHighLoad++
+        break
+      case 'saturated':
+        schedulableSaturated++
+        break
+    }
+  }
+
+  return {
+    canonicalHost,
+    schedulableTotal,
+    schedulableIdle,
+    schedulableInefficient,
+    schedulableShareable,
+    schedulableHighLoad,
+    schedulableSaturated,
+    schedulableAvailable: schedulableIdle + schedulableShareable,
+    monitorOnlyTotal: gpus.length - schedulableTotal,
+    monitoredTotal: gpus.length
+  }
+}
+
+export function applyGpuPoolPolicyToHost(host: HostSnapshot): void {
+  if (!host.nvidiaGpus || host.nvidiaGpus.length === 0) {
+    delete host.gpuPool
+    return
+  }
+  for (const gpu of host.nvidiaGpus) {
+    const decision = resolveGpuPoolPolicy(host, gpu.index)
+    gpu.poolSchedulable = decision.poolSchedulable
+    gpu.poolPolicyLabel = decision.poolPolicyLabel
+    gpu.poolPolicyReason = decision.poolPolicyReason
+  }
+  host.gpuPool = summarizeHostGpuPool(host)
+}
+
+export function summarizeGpuPool(hosts: HostSnapshot[]): GpuPoolSummary {
+  let schedulableTotal = 0
+  let schedulableIdle = 0
+  let schedulableInefficient = 0
+  let schedulableShareable = 0
+  let schedulableHighLoad = 0
+  let schedulableSaturated = 0
+  let monitoredTotal = 0
+  let onlineHosts = 0
+  let gpuHosts = 0
+  let schedulableHosts = 0
+  let offlineSchedulableHosts = 0
+  const seenCanonical = new Set<'gpu3' | 'gpu224'>()
+
+  for (const host of hosts) {
+    if (!host.online) {
+      if (isOfflinePoolHost(host)) offlineSchedulableHosts++
+      continue
+    }
+    onlineHosts++
+    if (!host.nvidiaGpus || host.nvidiaGpus.length === 0) continue
+    gpuHosts++
+    const hp = summarizeHostGpuPool(host)
+    if (!hp) continue
+    monitoredTotal += hp.monitoredTotal
+    // Deduplicate by canonical pool host so running locally on gpu3 + remote:gpu3 never double-counts
+    if (hp.canonicalHost && seenCanonical.has(hp.canonicalHost)) {
+      continue
+    }
+    if (hp.canonicalHost) seenCanonical.add(hp.canonicalHost)
+    schedulableTotal += hp.schedulableTotal
+    schedulableIdle += hp.schedulableIdle
+    schedulableInefficient += hp.schedulableInefficient
+    schedulableShareable += hp.schedulableShareable
+    schedulableHighLoad += hp.schedulableHighLoad
+    schedulableSaturated += hp.schedulableSaturated
+    if (hp.schedulableTotal > 0) schedulableHosts++
+  }
+
+  return {
+    schedulableTotal,
+    schedulableIdle,
+    schedulableInefficient,
+    schedulableShareable,
+    schedulableHighLoad,
+    schedulableSaturated,
+    schedulableAvailable: schedulableIdle + schedulableShareable,
+    monitoredTotal,
+    monitorOnlyTotal: Math.max(0, monitoredTotal - schedulableTotal),
+    monitoredHosts: hosts.length,
+    onlineHosts,
+    gpuHosts,
+    schedulableHosts,
+    offlineSchedulableHosts
+  }
+}
+
+export function applyGpuPoolPolicyToSnapshot(snapshot: BoardSnapshot): void {
+  for (const host of snapshot.hosts) {
+    applyGpuPoolPolicyToHost(host)
+  }
+  snapshot.poolSummary = summarizeGpuPool(snapshot.hosts)
+}
+
 export class GpuHistoryTracker {
   private readonly entries = new Map<string, GpuHistoryEntry>()
 
@@ -390,12 +711,14 @@ export class GpuHistoryTracker {
         delete gpu.lowComputeDurationSec
       }
     }
+    applyGpuPoolPolicyToHost(host)
   }
 
   applyToSnapshot(snapshot: BoardSnapshot): void {
     for (const host of snapshot.hosts) {
       this.applyToHost(host)
     }
+    snapshot.poolSummary = summarizeGpuPool(snapshot.hosts)
     const cutoff = snapshot.collectedAt - PRUNE_AGE_MS
     for (const [key, entry] of this.entries) {
       if (entry.lastSeenAt < cutoff) {

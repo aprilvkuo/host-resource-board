@@ -46,6 +46,18 @@
   --hrb-bar-warn: rgba(245, 158, 11, 0.88);
   --hrb-bar-danger: rgba(239, 68, 68, 0.88);
   --hrb-offline: rgba(239, 68, 68, 0.45);
+
+  /* GPU Pool Policy badges & monitor-only slots (Light) */
+  --hrb-pool-bg: rgba(22, 163, 74, 0.11);
+  --hrb-pool-bd: rgba(22, 163, 74, 0.28);
+  --hrb-pool-fg: #15803d;
+  --hrb-monitor-bg: rgba(100, 116, 139, 0.09);
+  --hrb-monitor-bd: rgba(100, 116, 139, 0.28);
+  --hrb-monitor-fg: #64748b;
+  --hrb-excluded-bg: rgba(245, 158, 11, 0.1);
+  --hrb-excluded-bd: rgba(245, 158, 11, 0.32);
+  --hrb-excluded-fg: #b45309;
+  --hrb-seg-monitor-bd: rgba(15, 23, 42, 0.34);
 }
 
 html.dark {
@@ -89,6 +101,18 @@ html.dark {
   --hrb-bar-warn: rgba(245, 158, 11, 0.82);
   --hrb-bar-danger: rgba(239, 68, 68, 0.82);
   --hrb-offline: rgba(248, 113, 113, 0.38);
+
+  /* GPU Pool Policy badges & monitor-only slots (Matte Obsidian Dark) */
+  --hrb-pool-bg: rgba(34, 197, 94, 0.13);
+  --hrb-pool-bd: rgba(74, 222, 128, 0.26);
+  --hrb-pool-fg: #4ade80;
+  --hrb-monitor-bg: rgba(161, 161, 170, 0.08);
+  --hrb-monitor-bd: rgba(161, 161, 170, 0.2);
+  --hrb-monitor-fg: #8a8f98;
+  --hrb-excluded-bg: rgba(245, 158, 11, 0.12);
+  --hrb-excluded-bd: rgba(245, 158, 11, 0.28);
+  --hrb-excluded-fg: #fbbf24;
+  --hrb-seg-monitor-bd: rgba(244, 244, 245, 0.28);
 }
 
 html, body {
@@ -341,13 +365,20 @@ html, body {
    ========================================================================== */
 .status-banner {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 3px;
   padding: 7px 10px;
   border-radius: 6px;
   border: 1px solid var(--hrb-border);
   background: var(--hrb-surface-1);
+}
+
+.status-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 .status-banner-left {
@@ -355,6 +386,15 @@ html, body {
   align-items: center;
   gap: 7px;
   min-width: 0;
+}
+
+.status-banner-meta {
+  padding-left: 15px;
+  font-size: 10.5px;
+  color: var(--hrb-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-sq {
@@ -489,6 +529,36 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.policy-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.policy-pill.is-pool {
+  background: var(--hrb-pool-bg);
+  border-color: var(--hrb-pool-bd);
+  color: var(--hrb-pool-fg);
+}
+
+.policy-pill.is-monitor {
+  background: var(--hrb-monitor-bg);
+  border-color: var(--hrb-monitor-bd);
+  color: var(--hrb-monitor-fg);
+}
+
+.host-item.is-monitor-only .host-name {
+  color: var(--hrb-text-2);
+}
+
 .host-summary {
   display: inline-flex;
   align-items: baseline;
@@ -541,6 +611,21 @@ html, body {
 .seg-shareable { background: var(--hrb-shareable); }
 .seg-high-load { background: var(--hrb-high-load); }
 .seg-saturated { background: var(--hrb-saturated); }
+
+.gpu-seg.is-monitor-only {
+  opacity: 0.48;
+  border: 1px dashed var(--hrb-seg-monitor-bd);
+}
+
+.gpu-seg.is-excluded {
+  opacity: 0.56;
+  border: 1px dashed var(--hrb-excluded-fg);
+}
+
+.gpu-seg.is-monitor-only:hover,
+.gpu-seg.is-excluded:hover {
+  opacity: 0.86;
+}
 
 /* Line 2 (Non-GPU / Mac mini): Crisp 4px Tremor Capacity Bar */
 .tremor-wrap {
@@ -660,12 +745,17 @@ html, body {
   border-bottom: 0;
 }
 
-.gpu-table .col-idx { width: 32px; }
-.gpu-table .col-util { width: 36px; text-align: right; }
-.gpu-table .col-vram { width: 64px; text-align: right; }
-.gpu-table .col-pwr { width: 40px; text-align: right; }
-.gpu-table .col-tmp { width: 32px; text-align: right; }
-.gpu-table .col-proc { width: auto; padding-left: 6px; }
+.gpu-table .col-idx { width: 28px; }
+.gpu-table .col-policy { width: 60px; }
+.gpu-table .col-util { width: 32px; text-align: right; }
+.gpu-table .col-vram { width: 56px; text-align: right; }
+.gpu-table .col-pwr { width: 36px; text-align: right; }
+.gpu-table .col-tmp { width: 28px; text-align: right; }
+.gpu-table .col-proc { width: auto; padding-left: 5px; }
+
+.gpu-row-monitor td {
+  color: var(--hrb-text-3);
+}
 
 .gpu-idx-cell {
   display: inline-flex;
@@ -675,12 +765,60 @@ html, body {
   font-weight: 500;
 }
 
+.gpu-row-monitor .gpu-idx-cell {
+  color: var(--hrb-text-2);
+}
+
+.gpu-policy-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gpu-policy-tag.is-pool {
+  background: var(--hrb-pool-bg);
+  border-color: var(--hrb-pool-bd);
+  color: var(--hrb-pool-fg);
+}
+
+.gpu-policy-tag.is-excluded {
+  background: var(--hrb-excluded-bg);
+  border-color: var(--hrb-excluded-bd);
+  color: var(--hrb-excluded-fg);
+}
+
+.gpu-policy-tag.is-monitor {
+  background: var(--hrb-monitor-bg);
+  border-color: var(--hrb-monitor-bd);
+  color: var(--hrb-monitor-fg);
+}
+
 .micro-sq {
   width: 7px;
   height: 7px;
   border-radius: 1.5px;
   flex-shrink: 0;
   display: inline-block;
+}
+
+.micro-sq.is-monitor-only {
+  opacity: 0.55;
+  border: 1px dashed var(--hrb-seg-monitor-bd);
+}
+
+.sq-monitor-legend {
+  background: var(--hrb-monitor-bg);
+  border: 1px dashed var(--hrb-seg-monitor-bd);
 }
 
 .gpu-proc-text {

@@ -12,6 +12,7 @@ import {
   round1,
   splitSections,
   stripSshUser,
+  summarizeGpuPool,
   type MacCpuOverride
 } from './parsers'
 import type {
@@ -36,7 +37,7 @@ export type CommandExecFn = (
 ) => Promise<{ stdout: string; stderr: string }>
 
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024
-export const MAX_REMOTE_CONCURRENCY = 5
+export const MAX_REMOTE_CONCURRENCY = 7
 export const HUB_CACHE_MAX_AGE_MS = 30_000
 export const HUB_CACHE_COLD_TIMEOUT_MS = 8_000
 export const HUB_CACHE_HOT_TIMEOUT_MS = 4_000
@@ -1132,6 +1133,7 @@ export async function collectBoardSnapshot(
     collectedAt: now(),
     refreshIntervalSec: settings.refreshIntervalSec,
     hosts,
-    alerts
+    alerts,
+    poolSummary: summarizeGpuPool(hosts)
   }
 }

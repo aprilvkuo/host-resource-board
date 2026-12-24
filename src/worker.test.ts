@@ -240,13 +240,13 @@ test('worker isolates offline remote host without failing local host snapshot', 
   await worker.deactivate()
 })
 
-test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 + gpu81 via jump SSH) and updates cluster status bar', async () => {
+test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 + gpu81 + gpu11 + gpu70) and applies GPU pool policy', async () => {
   let cleanup: (() => void) | null = null
   const host = mockHost({
     capabilities: ['settings:own'],
     settings: {
       remoteHosts:
-        'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81',
+        'gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70',
       refreshIntervalSec: 15,
       sshTimeoutSec: 6,
       localHostLabel: '',
@@ -264,6 +264,15 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
         runner: async (bin, args) => {
           if (bin === '/bin/sh') return { stdout: MOCK_MAC_OUT, stderr: '' }
           if (bin === 'ssh') {
+            if (args.includes('root@172.27.128.224')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'm7-model-gpu16').replaceAll(
+                  'NVIDIA A100-SXM4-80GB',
+                  'NVIDIA GeForce RTX 3090'
+                ),
+                stderr: ''
+              }
+            }
             if (args.includes('guohongjie@172.28.4.52')) {
               return {
                 stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-052').replaceAll(
@@ -279,22 +288,25 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
                 stderr: ''
               }
             }
-            if (args.includes('root@172.27.128.224')) {
-              return {
-                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'm7-model-gpu16').replaceAll(
-                  'NVIDIA A100-SXM4-80GB',
-                  'NVIDIA GeForce RTX 3090'
-                ),
-                stderr: ''
-              }
-            }
             if (args.includes('guohongjie@172.28.4.81')) {
               return {
                 stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-081'),
                 stderr: ''
               }
             }
-            return { stdout: MOCK_LINUX_OUT, stderr: '' }
+            if (args.includes('guohongjie@172.28.4.11')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-011'),
+                stderr: ''
+              }
+            }
+            if (args.includes('guohongjie@172.28.4.70')) {
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-070'),
+                stderr: ''
+              }
+            }
+            return { stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-003'), stderr: '' }
           }
           return { stdout: '', stderr: '' }
         }
@@ -307,20 +319,33 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
 
   const worker = await mountWorker(mockMain, { host })
   const snap = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
-  assert.equal(snap.hosts.length, 6)
+  assert.equal(snap.hosts.length, 8)
   assert.equal(snap.hosts[0].isLocal, true)
   assert.equal(snap.hosts[1].label, 'gpu3')
   assert.equal(snap.hosts[1].connectedVia, 'gpu3_ali')
-  assert.equal(snap.hosts[2].label, 'gpu52')
-  assert.equal(snap.hosts[2].hostname, 'ucloud-wlcb-gpu-052')
-  assert.equal(snap.hosts[2].connectedVia, 'gpu3_ali → 172.28.4.52')
-  assert.equal(snap.hosts[3].label, 'gpu16')
-  assert.equal(snap.hosts[3].connectedVia, 'gpu3_ali → 172.28.4.16')
-  assert.equal(snap.hosts[4].label, 'gpu224')
-  assert.equal(snap.hosts[4].connectedVia, 'gpu3_ali → 172.27.128.224')
+  assert.equal(snap.hosts[2].label, 'gpu224')
+  assert.equal(snap.hosts[2].connectedVia, 'gpu3_ali → 172.27.128.224')
+  assert.equal(snap.hosts[3].label, 'gpu52')
+  assert.equal(snap.hosts[4].label, 'gpu16')
   assert.equal(snap.hosts[5].label, 'gpu81')
-  assert.equal(snap.hosts[5].hostname, 'ucloud-wlcb-gpu-081')
-  assert.equal(snap.hosts[5].connectedVia, 'gpu3_ali → 172.28.4.81')
+  assert.equal(snap.hosts[6].label, 'gpu11')
+  assert.equal(snap.hosts[6].hostname, 'ucloud-wlcb-gpu-011')
+  assert.equal(snap.hosts[6].connectedVia, 'gpu3_ali → 172.28.4.11')
+  assert.equal(snap.hosts[7].label, 'gpu70')
+  assert.equal(snap.hosts[7].hostname, 'ucloud-wlcb-gpu-070')
+  assert.equal(snap.hosts[7].connectedVia, 'gpu3_ali → 172.28.4.70')
+
+  // MOCK_LINUX_OUT has 2 cards per host: idx 0 (high_load), idx 1 (idle)
+  // Schedulable cards: gpu3:0 (high_load), gpu3:1 (idle), gpu224:0 (high_load); gpu224:1 is Qwen4 excluded!
+  // All 5 monitor-only hosts (gpu52/16/81/11/70) have 0 schedulable cards.
+  assert.equal(snap.poolSummary?.monitoredTotal, 14)
+  assert.equal(snap.poolSummary?.schedulableTotal, 3)
+  assert.equal(snap.poolSummary?.schedulableIdle, 1)
+  assert.equal(snap.poolSummary?.monitorOnlyTotal, 11)
+  assert.equal(snap.hosts[2].nvidiaGpus?.[1].poolSchedulable, false)
+  assert.equal(snap.hosts[2].nvidiaGpus?.[1].poolPolicyLabel, '常驻 Qwen4')
+  assert.equal(snap.hosts[6].nvidiaGpus?.[1].poolSchedulable, false)
+  assert.equal(snap.hosts[7].nvidiaGpus?.[1].poolSchedulable, false)
 
   const sbCalls = worker.host.callsOf('statusBar.update')
   assert.equal(sbCalls.length, 1)
@@ -332,13 +357,13 @@ test('worker collects 6 hosts by default (local + gpu3 + gpu52 + gpu16 + gpu224 
     tooltip?: string
   }
   const sbPayload = sbCall.params ?? sbCall.input ?? sbCall.args ?? sbCall
-  assert.ok(String(sbPayload.text || '').includes('5机GPU 5空/10'))
+  assert.ok(String(sbPayload.text || '').includes('可支配空闲 1/3'), `unexpected text: ${String(sbPayload.text || '')}`)
+  assert.ok(String(sbPayload.text || '').includes('监控8机14卡'))
   assert.ok(String(sbPayload.tooltip || '').length <= 256)
   assert.ok(String(sbPayload.tooltip || '').includes('gpu3:'))
-  assert.ok(String(sbPayload.tooltip || '').includes('gpu52:'))
-  assert.ok(String(sbPayload.tooltip || '').includes('gpu16:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu224:'))
-  assert.ok(String(sbPayload.tooltip || '').includes('gpu81:'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu11(2卡)'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu70(2卡)'))
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

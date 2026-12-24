@@ -64,7 +64,7 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `remoteHosts` | string | `gpu3=gpu3_ali\|gpu3, gpu52=gpu3_ali\|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali\|gpu3>root@172.28.4.16, gpu224=gpu3_ali\|gpu3>root@172.27.128.224, gpu81=gpu3_ali\|gpu3>guohongjie@172.28.4.81` | Comma-separated SSH hosts. Supports `Label=primary\|fallback` and jump-host `Label=jump1\|jump2>user@target` syntax. Leave blank for local host only. |
+| `remoteHosts` | string | `gpu3=gpu3_ali\|gpu3, gpu224=gpu3_ali\|gpu3>root@172.27.128.224, gpu52=gpu3_ali\|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali\|gpu3>root@172.28.4.16, gpu81=gpu3_ali\|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali\|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali\|gpu3>guohongjie@172.28.4.70` | Comma-separated SSH hosts. Supports `Label=primary\|fallback` and jump-host `Label=jump1\|jump2>user@target` syntax. Leave blank for local host only. |
 | `refreshIntervalSec` | number | `15` | Polling interval in seconds (`5`–`300`). |
 | `sshTimeoutSec` | number | `6` | Per-host SSH connection timeout in seconds (`2`–`30`). |
 | `localHostLabel` | string | `""` | Custom display name for the local machine (auto-detects e.g. `Mac mini (M4)` or `MacBook Pro` when blank). |
@@ -72,11 +72,12 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 ### Example Configurations
 
-- **Default (6-host / 36-GPU cluster: local Mac + `gpu3` + `gpu52` + `gpu16` + `gpu224` + `gpu81`)**:
-  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81`
+- **Default (8-host / 52-GPU cluster: local Mac + `gpu3` + `gpu224` + `gpu52` + `gpu16` + `gpu81` + `gpu11` + `gpu70`)**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70`
+  - **GPU Pool Schedulable Whitelist (11 cards)**: `gpu3` (`0,1,4,5,6,7`; `2,3` excluded) and `gpu224` (`0,2,3,4,5`; `1` reserved for Qwen4 inference). Remaining 41 cards (`gpu52`/`gpu16`/`gpu81`/`gpu11`/`gpu70`, `gpu3:2,3`, `gpu224:1`) remain monitored but are never counted as schedulable idle capacity.
   - Works out of the box on any Mac mini / MacBook Pro that has `gpu3_ali`/`gpu3` SSH access — no separate SSH config or keys for internal GPU nodes needed on the client.
-- **MacBook Pro monitoring local MBP + 5 GPU nodes + Mac mini**:
-  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, Mac mini=mac-mini`
+- **MacBook Pro monitoring local MBP + 7 GPU nodes + Mac mini**:
+  - `remoteHosts`: `gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70, Mac mini=mac-mini`
 - **Dual-host lightweight setup (`local` + `gpu3` only)**:
   - `remoteHosts`: `gpu3=gpu3_ali|gpu3`
 
@@ -87,7 +88,7 @@ Configure under **Settings → Plugins → Host Resource Board**:
 
 ## Optional Hub Cache Daemon (Plan A2, `gpu3`)
 
-To cut 5-host / 36-GPU cluster collection latency from ~4s to ~230ms without installing anything on internal GPU nodes (`gpu52`/`gpu16`/`gpu224`/`gpu81`), deploy the lightweight user systemd service on the SSH hub (`gpu3`):
+To cut 8-host / 52-GPU cluster collection latency from ~4s to ~230ms without installing anything on internal GPU nodes (`gpu224`/`gpu52`/`gpu16`/`gpu81`/`gpu11`/`gpu70`), deploy the lightweight user systemd service on the SSH hub (`gpu3`):
 
 ```bash
 bash scripts/install-gpu3-cache.sh
@@ -96,6 +97,11 @@ bash scripts/install-gpu3-cache.sh
 The daemon (`scripts/hrb-cache-daemon.py`) uses only the Python 3 standard library, maintains private SSH ControlMaster connections to intranet nodes, eliminates `sleep 0.3` via in-memory `/proc/stat` deltas, runs `nvidia-smi` queries in parallel, and atomically publishes `/dev/shm/hrb-cache-<user>/cluster-v1.json` (`0700` dir / `0600` file). Clients automatically read it when fresh (`<= 30s` on hub clock) and fall back to live SSH probes otherwise.
 
 ## Changelog
+
+### v0.6.0
+- Added `gpu11` (`8×A100-SXM4-80GB`, `gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11`) and `gpu70` (`8×A100-SXM4-80GB`, `gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70`) to default `remoteHosts` and `scripts/hrb-cache-daemon.py` for **8-host / 52-GPU** cluster monitoring, with `MAX_REMOTE_CONCURRENCY = 7` and staggered cold SSH daemon launch.
+- Introduced orthogonal GPU pool scheduling policy fields (`poolSchedulable`, `poolPolicyLabel`, `poolPolicyReason`) and separated primary schedulable capacity (**11 cards**: `gpu3:0,1,4,5,6,7` + `gpu224:0,2,3,4,5`) from full-cluster monitoring (**52 cards**, 41 monitor-only including `gpu3:2,3`, `gpu224:1` Qwen4, and `gpu52`/`gpu16`/`gpu81`/`gpu11`/`gpu70`).
+- Updated status banner, bottom status bar, collapsed host matrix (`可支配 6/8` / `可支配 5/6` / `仅监控`, dashed muted slots for monitor-only/excluded GPUs), expanded per-GPU policy badges, and filter drawer (`全部节点 | 仅可支配`) while keeping `capabilities` strictly unchanged (`settings:own`) and 100% zero inline `style=`.
 
 ### v0.5.1
 - **Shared SSH ControlMaster & Resilient Keepalive**: Switched SSH ControlMaster socket directory to `/tmp/orca-ssh-cm-<uid>/%C` (`ControlPersist=300`) with relaxed `ServerAliveInterval=15` / `ServerAliveCountMax=3`, and capped non-primary fallback route `ConnectTimeout` to `4s`.

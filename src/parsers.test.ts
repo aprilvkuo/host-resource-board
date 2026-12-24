@@ -13,6 +13,9 @@ import {
   friendlyMacModel,
   GpuHistoryTracker,
   isLinuxLocalDiskSource,
+  resolveGpuPoolHostKey,
+  resolveGpuPoolPolicy,
+  summarizeGpuPool,
   isValidSshTarget,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
@@ -607,12 +610,15 @@ test('buildStatusBarSummary formats scheduling-oriented GPU summary, tooltip, an
   assert.equal(summary.visible, true)
   assert.equal(summary.tone, 'danger')
   assert.ok(summary.text.includes('Mac 13%'))
-  assert.ok(summary.text.includes('gpu3 1空+1共享/4'))
-  assert.ok(summary.tooltip.includes('可调度 2/4'))
+  // SAMPLE_LINUX_OUTPUT has gpu3 cards 0(inefficient, pool), 1(shareable, pool), 2(saturated, excluded), 3(idle, excluded)
+  // Card 3 (idle) MUST NOT leak into schedulable idle! Only 1 shareable out of 2 schedulable.
+  assert.ok(summary.text.includes('可支配 1可共享/2'), `unexpected text: ${summary.text}`)
+  assert.ok(summary.text.includes('监控2机4卡'))
+  assert.ok(summary.tooltip.includes('其余 2卡仅监控'))
   assert.ok(summary.tooltip.length <= 256)
-  assert.ok(summary.text.length <= 64)
+  assert.ok(summary.text.length <= 60)
 
-  // Test all-saturated status bar formatting
+  // Test monitor-only host (only excluded gpu3:2 card) -> strictly 0 schedulable
   const satHost: HostSnapshot = {
     ...gpu3,
     nvidiaGpus: gpu3.nvidiaGpus!.filter((g) => g.state === 'saturated')
@@ -621,7 +627,8 @@ test('buildStatusBarSummary formats scheduling-oriented GPU summary, tooltip, an
     { collectedAt: 1796100000000, refreshIntervalSec: 15, hosts: [satHost], alerts: [] },
     true
   )
-  assert.equal(satSummary.text, 'gpu3 1/1 饱和')
+  assert.ok(satSummary.text.includes('可支配 0卡'))
+  assert.ok(satSummary.text.includes('监控1机1卡'))
 
   const hidden = buildStatusBarSummary(board, false)
   assert.equal(hidden.visible, false)
@@ -970,7 +977,7 @@ test('parseLinuxProbeOutput accurately parses real gpu52 (6x H100) sample with F
   assert.equal(formatGpuDistribution(counts), '1空闲 · 1高负载 · 4饱和')
 })
 
-test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 4+ host clusters concisely without overflow', () => {
+test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 8-host clusters concisely without overflow or monitor-only leakage', () => {
   const mac = parseMacProbeOutput(SAMPLE_MAC_OUTPUT, {
     id: 'local',
     isLocal: true,
@@ -994,6 +1001,7 @@ test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 4+ host clus
     durationMs: 700
   })
 
+  // gpu3 has 2 schedulable (idx 0 inefficient, idx 1 shareable; idx 2,3 excluded); gpu52 is monitor-only (1 idle MUST NOT leak)
   const board3: BoardSnapshot = {
     collectedAt: 1796100000000,
     refreshIntervalSec: 15,
@@ -1004,34 +1012,92 @@ test('buildStatusBarSummary formats 3-host (Mac + gpu3 + gpu52) and 4+ host clus
   assert.equal(s3.visible, true)
   assert.equal(s3.tone, 'danger')
   assert.ok(s3.text.includes('Mac 13%'))
-  assert.ok(s3.text.includes('gpu3 1空+1共/4'))
-  assert.ok(s3.text.includes('gpu52 1空/6'))
+  assert.ok(s3.text.includes('可支配 1可共享/2'), `unexpected s3.text: ${s3.text}`)
+  assert.ok(s3.text.includes('监控3机10卡'))
   assert.ok(s3.text.length <= 60)
   assert.ok(s3.tooltip.includes('Mac mini (M4):'))
   assert.ok(s3.tooltip.includes('gpu3:'))
-  assert.ok(s3.tooltip.includes('gpu52:'))
+  assert.ok(s3.tooltip.includes('gpu52[仅监控]:'))
 
-  // 6-host / 5-GPU-node cluster triggers cluster overview status bar format (e.g. `5机GPU X空+Y共享/N`)
-  const gpu16: HostSnapshot = { ...gpu3, id: 'remote:gpu16', label: 'gpu16' }
-  const gpu224: HostSnapshot = { ...gpu52, id: 'remote:gpu224', label: 'gpu224' }
-  const gpu81: HostSnapshot = { ...gpu3, id: 'remote:gpu81', label: 'gpu81' }
-  const board6: BoardSnapshot = {
+  // 8-host cluster: gpu224 (real hostname m7-model-gpu16, 6 cards -> 5 schedulable with card 1 excluded) + 5 monitor-only hosts
+  const gpu224 = parseLinuxProbeOutput(
+    SAMPLE_GPU52_OUTPUT.replace('ucloud-wlcb-gpu-052', 'm7-model-gpu16'),
+    {
+      id: 'remote:gpu224',
+      label: 'gpu224',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.27.128.224',
+      collectedAt: 1796100000000,
+      durationMs: 650
+    }
+  )
+  const gpu16 = parseLinuxProbeOutput(
+    SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-016'),
+    {
+      id: 'remote:gpu16',
+      label: 'gpu16',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.28.4.16',
+      collectedAt: 1796100000000,
+      durationMs: 600
+    }
+  )
+  const gpu81 = parseLinuxProbeOutput(
+    SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-081'),
+    {
+      id: 'remote:gpu81',
+      label: 'gpu81',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.28.4.81',
+      collectedAt: 1796100000000,
+      durationMs: 600
+    }
+  )
+  const gpu11 = parseLinuxProbeOutput(
+    SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-011'),
+    {
+      id: 'remote:gpu11',
+      label: 'gpu11',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.28.4.11',
+      collectedAt: 1796100000000,
+      durationMs: 600
+    }
+  )
+  const gpu70 = parseLinuxProbeOutput(
+    SAMPLE_LINUX_OUTPUT.replace('ucloud-wlcb-gpu-003', 'ucloud-wlcb-gpu-070'),
+    {
+      id: 'remote:gpu70',
+      label: 'gpu70',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.28.4.70',
+      collectedAt: 1796100000000,
+      durationMs: 600
+    }
+  )
+
+  const board8: BoardSnapshot = {
     collectedAt: 1796100000000,
     refreshIntervalSec: 15,
-    hosts: [mac, gpu3, gpu52, gpu16, gpu224, gpu81],
+    hosts: [mac, gpu3, gpu224, gpu52, gpu16, gpu81, gpu11, gpu70],
     alerts: [...mac.alerts, ...gpu3.alerts, ...gpu52.alerts]
   }
-  const s6 = buildStatusBarSummary(board6, true)
-  assert.ok(s6.text.length <= 60)
-  assert.ok(s6.tooltip.length <= 256)
-  assert.ok(s6.text.includes('Mac 13%'))
-  assert.ok(s6.text.includes('5机GPU 5空+3共享/24'))
-  assert.ok(s6.tooltip.includes('Mac:'))
-  assert.ok(s6.tooltip.includes('gpu3:'))
-  assert.ok(s6.tooltip.includes('gpu52:'))
-  assert.ok(s6.tooltip.includes('gpu16:'))
-  assert.ok(s6.tooltip.includes('gpu224:'))
-  assert.ok(s6.tooltip.includes('gpu81:'))
+  const s8 = buildStatusBarSummary(board8, true)
+  assert.ok(s8.text.length <= 60, `s8.text too long (${s8.text.length}): ${s8.text}`)
+  assert.ok(s8.tooltip.length <= 256, `s8.tooltip too long (${s8.tooltip.length}): ${s8.tooltip}`)
+  assert.ok(s8.text.includes('Mac 13%'))
+  // gpu3: 0 idle + 1 shareable / 2 schedulable; gpu224 (from SAMPLE_GPU52_OUTPUT): card 5 is idle -> 1 idle / 5 schedulable
+  // Total schedulable: 1 idle + 1 shareable / 7; total monitored: 4+6+6+4+4+4+4 = 32
+  assert.ok(s8.text.includes('可支配 1空+1共/7') || s8.text.includes('可支配空闲 1/7 (+1共)'), `unexpected s8.text: ${s8.text}`)
+  assert.ok(s8.text.includes('监控8机32卡'), `unexpected s8.text: ${s8.text}`)
+  assert.ok(s8.tooltip.includes('Mac:'))
+  assert.ok(s8.tooltip.includes('gpu3:'))
+  assert.ok(s8.tooltip.includes('gpu224:'))
+  assert.ok(s8.tooltip.includes('gpu52(6卡)'))
+  assert.ok(s8.tooltip.includes('gpu16(4卡)'))
+  assert.ok(s8.tooltip.includes('gpu81(4卡)'))
+  assert.ok(s8.tooltip.includes('gpu11(4卡)'))
+  assert.ok(s8.tooltip.includes('gpu70(4卡)'))
 })
 
 test('parseLinuxProbeOutput parses Chinese-locale free output (gpu224 fallback) and mapWithConcurrency caps parallelism', async () => {
@@ -1544,4 +1610,276 @@ test('collectBoardSnapshot reads hub cache in 1 SSH call immune to clock skew an
   assert.deepEqual(hubAttemptsC, ['gpu3_ali', 'gpu3'])
   assert.equal(snapC.hosts[1].connectedVia, 'gpu3 · cache')
   assert.equal(snapC.hosts[2].connectedVia, 'gpu3 → 172.28.4.52 · cache')
+})
+
+
+test('GPU pool whitelist strictly matches 11 cards (gpu3:0,1,4,5,6,7 + gpu224:0,2,3,4,5), blocks macOS local, and isolates monitor-only hosts', () => {
+  // 1. macOS local host NEVER matches gpu3/gpu224 even if mislabeled
+  assert.equal(
+    resolveGpuPoolHostKey({
+      id: 'local',
+      label: 'gpu3',
+      hostname: 'ucloud-wlcb-gpu-003',
+      platform: 'macos',
+      isLocal: true
+    }),
+    null
+  )
+  assert.equal(
+    resolveGpuPoolHostKey({
+      id: 'local',
+      label: 'Mac mini (M4)',
+      hostname: 'eggdeMac-mini.local',
+      platform: 'macos',
+      isLocal: true
+    }),
+    null
+  )
+  // Generic Linux local host with non-gpu3 hostname does NOT match gpu3
+  assert.equal(
+    resolveGpuPoolHostKey({
+      id: 'local',
+      label: 'local',
+      hostname: 'dev-linux-box',
+      platform: 'linux',
+      isLocal: true
+    }),
+    null
+  )
+  // Jump routes via gpu3_ali -> 172.28.4.11 / .70 / .16 / .81 / .52 MUST NEVER match gpu3!
+  for (const [label, ip, hostname] of [
+    ['gpu11', '172.28.4.11', 'ucloud-wlcb-gpu-011'],
+    ['gpu70', '172.28.4.70', 'ucloud-wlcb-gpu-070'],
+    ['gpu16', '172.28.4.16', 'ucloud-wlcb-gpu-016'],
+    ['gpu81', '172.28.4.81', 'ucloud-wlcb-gpu-081'],
+    ['gpu52', '172.28.4.52', 'ucloud-wlcb-gpu-052'],
+    ['jetson_16', '172.28.4.99', 'jetson_16']
+  ] as const) {
+    assert.equal(
+      resolveGpuPoolHostKey({
+        id: `remote:${label}`,
+        label,
+        hostname,
+        platform: 'linux',
+        isLocal: false,
+        connectedVia: `gpu3_ali → ${ip} · cache`
+      }),
+      null,
+      `${label} must be monitor-only`
+    )
+  }
+
+  // 2. gpu3 exact whitelist: 0,1,4,5,6,7 schedulable; 2,3 excluded (禁排)
+  const gpu3Id = {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    hostname: 'ucloud-wlcb-gpu-003',
+    platform: 'linux',
+    isLocal: false,
+    connectedVia: 'gpu3_ali · cache'
+  }
+  assert.equal(resolveGpuPoolHostKey(gpu3Id), 'gpu3')
+  for (const i of [0, 1, 4, 5, 6, 7]) {
+    const d = resolveGpuPoolPolicy(gpu3Id, i)
+    assert.equal(d.poolSchedulable, true, `gpu3:${i} should be schedulable`)
+    assert.equal(d.poolPolicyLabel, '可支配')
+  }
+  for (const i of [2, 3]) {
+    const d = resolveGpuPoolPolicy(gpu3Id, i)
+    assert.equal(d.poolSchedulable, false, `gpu3:${i} must be excluded`)
+    assert.equal(d.poolPolicyLabel, '禁排')
+  }
+
+  // 3. gpu224 exact whitelist (even with real hostname m7-model-gpu16): 0,2,3,4,5 schedulable; 1 excluded (常驻 Qwen4)
+  const gpu224Id = {
+    id: 'remote:gpu224',
+    label: 'gpu224',
+    hostname: 'm7-model-gpu16',
+    platform: 'linux',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.27.128.224 · cache'
+  }
+  assert.equal(resolveGpuPoolHostKey(gpu224Id), 'gpu224')
+  for (const i of [0, 2, 3, 4, 5]) {
+    const d = resolveGpuPoolPolicy(gpu224Id, i)
+    assert.equal(d.poolSchedulable, true, `gpu224:${i} should be schedulable`)
+    assert.equal(d.poolPolicyLabel, '可支配')
+  }
+  const qwenCard = resolveGpuPoolPolicy(gpu224Id, 1)
+  assert.equal(qwenCard.poolSchedulable, false)
+  assert.equal(qwenCard.poolPolicyLabel, '常驻 Qwen4')
+
+  // 4. Full 8-host 52-GPU cluster summary & status bar zero leakage
+  const makeLinuxOut = (hostname: string, gpuCount: number, idleIndices: Set<number>) => {
+    const gpuLines = Array.from({ length: gpuCount }, (_, i) =>
+      idleIndices.has(i)
+        ? `${i}, GPU-${hostname}-${i}, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 32, 60.0, 400.0`
+        : `${i}, GPU-${hostname}-${i}, NVIDIA A100-SXM4-80GB, 92, 65, 62000, 81920, 68, 310.0, 400.0`
+    ).join('\n')
+    return `===OS===
+Linux
+===HOST===
+${hostname}
+===CPU_INFO===
+64
+Model name: Intel Xeon
+===CPU_STAT===
+cpu 100 0 100 800 0 0 0 0 0 0
+cpu 200 0 150 1450 0 0 0 0 0 0
+===LOAD===
+2.0 2.0 2.0 1/200 1000
+===UPTIME===
+86400.0 100000.0
+===MEM===
+              total        used        free      shared  buff/cache   available
+Mem:    549755813888 109951162777 300000000000 1000000 139804651111 420000000000
+Swap:     8589930496            0   8589930496
+===DISK===
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/nvme0n1 100000000 40000000 60000000 40% /
+===GPU===
+${gpuLines}
+===GPU_PROCS===
+===GPU_PID_INFO===
+===PS_CPU===
+===PS_MEM===
+`
+  }
+
+  const mac = parseMacProbeOutput(SAMPLE_MAC_OUTPUT, {
+    id: 'local',
+    isLocal: true,
+    collectedAt: 1796100000000,
+    durationMs: 80
+  })
+  // Make ALL monitor-only GPUs & excluded GPUs idle, and ONLY 2 schedulable GPUs idle (gpu3:4 + gpu224:5)
+  const gpu3 = parseLinuxProbeOutput(makeLinuxOut('ucloud-wlcb-gpu-003', 8, new Set([2, 3, 4])), {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali · cache',
+    collectedAt: 1796100000000,
+    durationMs: 200
+  })
+  const gpu224 = parseLinuxProbeOutput(makeLinuxOut('m7-model-gpu16', 6, new Set([1, 5])), {
+    id: 'remote:gpu224',
+    label: 'gpu224',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.27.128.224 · cache',
+    collectedAt: 1796100000000,
+    durationMs: 200
+  })
+  const makeMonHost = (label: string, ip: string, hostname: string, count: number) =>
+    parseLinuxProbeOutput(
+      makeLinuxOut(hostname, count, new Set(Array.from({ length: count }, (_, i) => i))),
+      {
+        id: `remote:${label}`,
+        label,
+        isLocal: false,
+        connectedVia: `gpu3_ali → ${ip} · cache`,
+        collectedAt: 1796100000000,
+        durationMs: 200
+      }
+    )
+  const gpu52 = makeMonHost('gpu52', '172.28.4.52', 'ucloud-wlcb-gpu-052', 6)
+  const gpu16 = makeMonHost('gpu16', '172.28.4.16', 'ucloud-wlcb-gpu-016', 8)
+  const gpu81 = makeMonHost('gpu81', '172.28.4.81', 'ucloud-wlcb-gpu-081', 8)
+  const gpu11 = makeMonHost('gpu11', '172.28.4.11', 'ucloud-wlcb-gpu-011', 8)
+  const gpu70 = makeMonHost('gpu70', '172.28.4.70', 'ucloud-wlcb-gpu-070', 8)
+
+  const hosts = [mac, gpu3, gpu224, gpu52, gpu16, gpu81, gpu11, gpu70]
+  const pool = summarizeGpuPool(hosts)
+  assert.equal(pool.monitoredHosts, 8)
+  assert.equal(pool.monitoredTotal, 52)
+  assert.equal(pool.schedulableTotal, 11)
+  assert.equal(pool.monitorOnlyTotal, 41)
+  assert.equal(pool.schedulableIdle, 2, 'only gpu3:4 and gpu224:5 must count as schedulable idle')
+  assert.equal(pool.schedulableHosts, 2)
+
+  const sb = buildStatusBarSummary(
+    { collectedAt: 1796100000000, refreshIntervalSec: 15, hosts, alerts: [], poolSummary: pool },
+    true
+  )
+  assert.ok(sb.text.includes('可支配空闲 2/11'), `unexpected status bar text: ${sb.text}`)
+  assert.ok(sb.text.includes('监控8机52卡'), `unexpected status bar text: ${sb.text}`)
+  assert.ok(sb.tooltip.includes('其余 41卡仅监控'), `unexpected tooltip: ${sb.tooltip}`)
+  assert.ok(sb.tooltip.includes('gpu11(8卡)'))
+  assert.ok(sb.tooltip.includes('gpu70(8卡)'))
+  assert.ok(sb.tooltip.length <= 256)
+  assert.ok(sb.text.length <= 60)
+
+  // All 11 schedulable cards busy while 41 monitor-only cards are ALL idle -> MUST report 11卡占用, ZERO idle leak!
+  const gpu3Busy = parseLinuxProbeOutput(makeLinuxOut('ucloud-wlcb-gpu-003', 8, new Set([2, 3])), {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali · cache',
+    collectedAt: 1796100000000,
+    durationMs: 200
+  })
+  const gpu224Busy = parseLinuxProbeOutput(makeLinuxOut('m7-model-gpu16', 6, new Set([1])), {
+    id: 'remote:gpu224',
+    label: 'gpu224',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.27.128.224 · cache',
+    collectedAt: 1796100000000,
+    durationMs: 200
+  })
+  const busyHosts = [mac, gpu3Busy, gpu224Busy, gpu52, gpu16, gpu81, gpu11, gpu70]
+  const busyPool = summarizeGpuPool(busyHosts)
+  assert.equal(busyPool.schedulableIdle, 0)
+  assert.equal(busyPool.schedulableAvailable, 0)
+  const sbBusy = buildStatusBarSummary(
+    { collectedAt: 1796100000000, refreshIntervalSec: 15, hosts: busyHosts, alerts: [], poolSummary: busyPool },
+    true
+  )
+  assert.ok(sbBusy.text.includes('可支配 11卡占用'), `expected 11卡占用, got: ${sbBusy.text}`)
+
+  // P2-2: label fallback MUST NOT trust arbitrary non-pool destination hostnames
+  assert.equal(
+    resolveGpuPoolHostKey({
+      id: 'remote:gpu224',
+      label: 'gpu224',
+      hostname: 'some-random-box',
+      platform: 'linux',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → some-box'
+    }),
+    null
+  )
+  assert.equal(
+    resolveGpuPoolHostKey({
+      id: 'remote:gpu3',
+      label: 'gpu3',
+      hostname: 'other-box',
+      platform: 'linux',
+      isLocal: false,
+      connectedVia: 'otherhost'
+    }),
+    null
+  )
+
+  // P2-1: duplicate canonical gpu3 (local Linux gpu3 + remote:gpu3) MUST NOT double-count 12 cards
+  const localGpu3 = parseLinuxProbeOutput(makeLinuxOut('ucloud-wlcb-gpu-003', 8, new Set([4])), {
+    id: 'local',
+    label: 'gpu3-local',
+    isLocal: true,
+    connectedVia: 'local',
+    collectedAt: 1796100000000,
+    durationMs: 80
+  })
+  const dedupPool = summarizeGpuPool([localGpu3, gpu3, gpu224])
+  assert.equal(dedupPool.schedulableTotal, 11, 'duplicate canonical gpu3 must not double-count')
+
+  // P2-3: offline gpu3 & gpu224 with online monitor-only gpu70 reports outage instead of claiming monitor-only
+  const offlineGpu3: HostSnapshot = { ...gpu3, online: false, nvidiaGpus: undefined, error: 'timeout' }
+  const offlineGpu224: HostSnapshot = { ...gpu224, online: false, nvidiaGpus: undefined, error: 'timeout' }
+  const outagePool = summarizeGpuPool([mac, offlineGpu3, offlineGpu224, gpu70])
+  assert.equal(outagePool.schedulableTotal, 0)
+  assert.equal(outagePool.offlineSchedulableHosts, 2)
+  const sbOutage = buildStatusBarSummary(
+    { collectedAt: 1796100000000, refreshIntervalSec: 15, hosts: [mac, offlineGpu3, offlineGpu224, gpu70], alerts: [], poolSummary: outagePool },
+    true
+  )
+  assert.ok(sbOutage.text.includes('可支配节点离线'), `expected 可支配节点离线, got: ${sbOutage.text}`)
 })

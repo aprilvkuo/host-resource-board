@@ -1,10 +1,16 @@
 import {
+  applyGpuPoolPolicyToHost,
+  applyGpuPoolPolicyToSnapshot,
   classifyNvidiaGpu,
   computePowerPct,
   countNvidiaGpuStates,
   formatGpuDistribution,
   GPU_STATE_LABELS,
-  GpuHistoryTracker
+  GpuHistoryTracker,
+  resolveGpuPoolHostKey,
+  resolveGpuPoolPolicy,
+  summarizeGpuPool,
+  summarizeHostGpuPool
 } from './gpu-state'
 import type {
   AppleGpuMetrics,
@@ -23,12 +29,18 @@ import type {
 } from './types'
 
 export {
+  applyGpuPoolPolicyToHost,
+  applyGpuPoolPolicyToSnapshot,
   classifyNvidiaGpu,
   computePowerPct,
   countNvidiaGpuStates,
   formatGpuDistribution,
   GPU_STATE_LABELS,
-  GpuHistoryTracker
+  GpuHistoryTracker,
+  resolveGpuPoolHostKey,
+  resolveGpuPoolPolicy,
+  summarizeGpuPool,
+  summarizeHostGpuPool
 }
 
 const SAFE_SSH_USER_RE = /^[A-Za-z0-9._-]{1,64}$/
@@ -948,6 +960,7 @@ export function parseLinuxProbeOutput(
       state,
       stateLabel: label,
       statusReason: reason,
+      poolSchedulable: false,
       processes,
       processSummary: summarizeGpuProcesses(processes)
     })
@@ -978,6 +991,7 @@ export function parseLinuxProbeOutput(
     alerts: []
   }
 
+  applyGpuPoolPolicyToHost(host)
   host.alerts = evaluateHostAlerts(host)
   return host
 }
@@ -1101,38 +1115,6 @@ function shortHostTag(host: HostSnapshot): string {
   return host.label.split(/[\s(]+/)[0] || host.id
 }
 
-function formatStatusBarGpuTag(
-  tag: string,
-  counts: ReturnType<typeof countNvidiaGpuStates>,
-  mode: 'single' | 'multi' | 'compact'
-): string {
-  const { total, idle, shareable, inefficient, highLoad, saturated } = counts
-  if (mode === 'compact') {
-    if (idle > 0 && shareable > 0) return `${tag} ${idle}空${shareable}共/${total}`
-    if (idle > 0) return `${tag} ${idle}空/${total}`
-    if (shareable > 0) return `${tag} ${shareable}共/${total}`
-    if (inefficient > 0) return `${tag} ${inefficient}低/${total}`
-    if (saturated === total) return `${tag} ${total}饱`
-    return `${tag} 0可/${total}`
-  }
-
-  if (mode === 'multi') {
-    if (idle > 0 && shareable > 0) return `${tag} ${idle}空+${shareable}共/${total}`
-    if (idle > 0) return `${tag} ${idle}空/${total}`
-    if (shareable > 0) return `${tag} ${shareable}共/${total}`
-    if (inefficient > 0) return `${tag} ${inefficient}低效/${total}`
-    if (saturated === total) return `${tag} ${total}/${total}饱`
-    return `${tag} ${highLoad}高+${saturated}饱/${total}`
-  }
-
-  if (idle > 0 && shareable > 0) return `${tag} ${idle}空+${shareable}共享/${total}`
-  if (idle > 0) return `${tag} ${idle}空/${total} GPU`
-  if (shareable > 0) return `${tag} ${shareable}共享/${total} GPU`
-  if (inefficient > 0) return `${tag} ${inefficient}低效/${total} GPU`
-  if (saturated === total) return `${tag} ${total}/${total} 饱和`
-  return `${tag} ${highLoad}高+${saturated}饱/${total}`
-}
-
 function formatGpuDistCompact(counts: ReturnType<typeof countNvidiaGpuStates>): string {
   const parts: string[] = []
   if (counts.idle > 0) parts.push(`${counts.idle}空`)
@@ -1141,6 +1123,41 @@ function formatGpuDistCompact(counts: ReturnType<typeof countNvidiaGpuStates>): 
   if (counts.highLoad > 0) parts.push(`${counts.highLoad}高`)
   if (counts.saturated > 0) parts.push(`${counts.saturated}饱`)
   return parts.join(' ') || '无GPU'
+}
+
+function formatPoolPrimaryBarText(
+  pool: ReturnType<typeof summarizeGpuPool>,
+  compact: boolean
+): string {
+  const {
+    schedulableTotal,
+    schedulableIdle,
+    schedulableShareable,
+    schedulableInefficient
+  } = pool
+
+  if (schedulableTotal === 0) {
+    return pool.offlineSchedulableHosts > 0 ? '可支配节点离线' : '可支配 0卡'
+  }
+  if (schedulableIdle > 0 && schedulableShareable > 0) {
+    return compact
+      ? `可支配 ${schedulableIdle}空+${schedulableShareable}共/${schedulableTotal}`
+      : `可支配空闲 ${schedulableIdle}/${schedulableTotal} (+${schedulableShareable}共)`
+  }
+  if (schedulableIdle > 0) {
+    return `可支配空闲 ${schedulableIdle}/${schedulableTotal}`
+  }
+  if (schedulableShareable > 0) {
+    return compact
+      ? `可支配 ${schedulableShareable}共/${schedulableTotal}`
+      : `可支配 ${schedulableShareable}可共享/${schedulableTotal}`
+  }
+  if (schedulableInefficient > 0) {
+    return compact
+      ? `可支配 ${schedulableTotal}卡占(${schedulableInefficient}低)`
+      : `可支配 ${schedulableTotal}卡占用(${schedulableInefficient}低效)`
+  }
+  return `可支配 ${schedulableTotal}卡占用`
 }
 
 export function buildStatusBarSummary(
@@ -1156,22 +1173,17 @@ export function buildStatusBarSummary(
     }
   }
 
-  const gpuHostsCount = snapshot.hosts.filter(
-    (h) => h.online && h.nvidiaGpus && h.nvidiaGpus.length > 0
-  ).length
+  const pool = summarizeGpuPool(snapshot.hosts)
   const isMultiHost = snapshot.hosts.length >= 3
   const isLargeCluster = snapshot.hosts.length >= 4
-  const isMultiGpuHost = gpuHostsCount >= 2
 
-  const standardParts: string[] = []
-  const compactParts: string[] = []
-  const tooltipLines: string[] = []
+  const nonGpuParts: string[] = []
+  const schedulableLines: string[] = []
+  const monitorOnlyCompactItems: string[] = []
+  const monitorOnlyDetailLines: string[] = []
+  const nonGpuLines: string[] = []
+  const offlineLines: string[] = []
 
-  let clusterIdle = 0
-  let clusterShareable = 0
-  let clusterInefficient = 0
-  let clusterSaturated = 0
-  let clusterTotal = 0
   let offlineCount = 0
   let localCompactPart = ''
 
@@ -1179,9 +1191,8 @@ export function buildStatusBarSummary(
     const tag = shortHostTag(host)
     if (!host.online) {
       offlineCount++
-      standardParts.push(`${tag} 离线`)
-      compactParts.push(`${tag}离线`)
-      tooltipLines.push(
+      nonGpuParts.push(`${tag} 离线`)
+      offlineLines.push(
         isLargeCluster
           ? `${tag}: 离线`
           : `${host.label}: 离线 (${(host.error || '不可达').slice(0, 48)})`
@@ -1191,47 +1202,39 @@ export function buildStatusBarSummary(
 
     if (host.nvidiaGpus && host.nvidiaGpus.length > 0) {
       const counts = countNvidiaGpuStates(host.nvidiaGpus)
-      const { total, idle, shareable, inefficient, saturated, schedulable } = counts
-      clusterIdle += idle
-      clusterShareable += shareable
-      clusterInefficient += inefficient
-      clusterSaturated += saturated
-      clusterTotal += total
-
-      standardParts.push(
-        formatStatusBarGpuTag(tag, counts, isMultiGpuHost ? 'multi' : 'single')
-      )
-      compactParts.push(formatStatusBarGpuTag(tag, counts, 'compact'))
-
+      const hp = summarizeHostGpuPool(host)
       const cpuNum = host.cpu ? `${host.cpu.usagePct.toFixed(0)}%` : '--'
       const memNum = host.memory ? `${host.memory.usedPct.toFixed(0)}%` : '--'
-      if (isLargeCluster) {
-        tooltipLines.push(
-          `${host.label}: C${cpuNum} M${memNum} · ${formatGpuDistCompact(counts)} (${schedulable}/${total})`
-        )
-      } else if (isMultiHost) {
-        tooltipLines.push(
-          `${host.label}: CPU ${cpuNum}·RAM ${memNum} · ${formatGpuDistCompact(counts)} (${schedulable}/${total})`
+
+      if (hp && hp.schedulableTotal > 0) {
+        const shareSuffix = hp.schedulableShareable > 0 ? `+${hp.schedulableShareable}共` : ''
+        const ineffSuffix =
+          hp.schedulableIdle === 0 && hp.schedulableShareable === 0 && hp.schedulableInefficient > 0
+            ? `(${hp.schedulableInefficient}低)`
+            : ''
+        schedulableLines.push(
+          isLargeCluster
+            ? `${host.label}: 可支配${hp.schedulableIdle}空${shareSuffix}${ineffSuffix}/${hp.schedulableTotal} (${counts.total}卡 C${cpuNum})`
+            : `${host.label}: 可支配 ${hp.schedulableIdle}空${shareSuffix}${ineffSuffix}/${hp.schedulableTotal} · 全卡 ${formatGpuDistCompact(counts)} · C${cpuNum} M${memNum}`
         )
       } else {
-        const distStr = formatGpuDistribution(counts)
-        tooltipLines.push(
-          `${host.label}: CPU ${cpuNum} · RAM ${memNum} · ${distStr} (可调度 ${schedulable}/${total})`
+        monitorOnlyCompactItems.push(`${host.label}(${counts.total}卡)`)
+        monitorOnlyDetailLines.push(
+          `${host.label}[仅监控]: C${cpuNum} M${memNum} · ${formatGpuDistCompact(counts)}`
         )
       }
     } else {
       const cpuPct = host.cpu ? `${Math.round(host.cpu.usagePct)}%` : '--'
       const part = `${tag} ${cpuPct}`
-      standardParts.push(part)
-      compactParts.push(part)
+      nonGpuParts.push(part)
       if (host.isLocal) localCompactPart = part
       const memStr = host.memory
         ? `RAM ${formatGiB(host.memory.usedBytes)}/${formatGiB(host.memory.totalBytes)}`
         : ''
       const gpuStr = host.appleGpu ? ` · GPU ${host.appleGpu.deviceUtilPct}%` : ''
-      tooltipLines.push(
+      nonGpuLines.push(
         isLargeCluster
-          ? `${tag}: C${cpuPct} · ${memStr}${gpuStr}`
+          ? `${tag}: C${cpuPct} · ${memStr}`
           : `${host.label}: CPU ${cpuPct} · ${memStr}${gpuStr}`
       )
     }
@@ -1240,45 +1243,49 @@ export function buildStatusBarSummary(
   const hasDanger = snapshot.alerts.some((a) => a.severity === 'danger')
   const hasWarn = snapshot.alerts.some((a) => a.severity === 'warn')
   const tone = hasDanger ? 'danger' : hasWarn ? 'warning' : 'neutral'
-
   const alertPrefix = hasDanger ? '⚠ ' : ''
-  const standardText = `${alertPrefix}${standardParts.join(' · ') || 'Host Resources'}`
-  const compactText = `${alertPrefix}${compactParts.join(' · ') || 'Host Resources'}`
 
-  const buildClusterAggregateText = (shortShareLabel: boolean): string => {
-    const shareWord = shortShareLabel ? '共' : '共享'
-    const aggParts: string[] = []
-    if (localCompactPart) aggParts.push(localCompactPart)
-    const gpuSummary =
-      clusterIdle > 0 && clusterShareable > 0
-        ? `${gpuHostsCount}机GPU ${clusterIdle}空+${clusterShareable}${shareWord}/${clusterTotal}`
-        : clusterIdle > 0
-          ? `${gpuHostsCount}机GPU ${clusterIdle}空/${clusterTotal}`
-          : clusterShareable > 0
-            ? `${gpuHostsCount}机GPU ${clusterShareable}${shareWord}/${clusterTotal}`
-            : clusterInefficient > 0
-              ? `${gpuHostsCount}机GPU ${clusterInefficient}低效/${clusterTotal}`
-              : clusterSaturated === clusterTotal
-                ? `${gpuHostsCount}机GPU ${clusterTotal}/${clusterTotal}饱和`
-                : `${gpuHostsCount}机GPU 0可调/${clusterTotal}`
-    aggParts.push(gpuSummary)
-    if (offlineCount > 0) aggParts.push(`${offlineCount}离线`)
-    return `${alertPrefix}${aggParts.join(' · ')}`
-  }
-
-  let chosenText = standardText
-  if (gpuHostsCount >= 3 && clusterTotal > 0) {
-    // 3+ GPU hosts (e.g. 5-host / 28-GPU cluster): switch directly to compact cluster overview
-    chosenText = buildClusterAggregateText(false)
-    if (chosenText.length > 52) {
-      chosenText = buildClusterAggregateText(true)
+  let chosenText: string
+  if (pool.monitoredTotal > 0) {
+    const buildPoolBar = (compact: boolean, includeLocal: boolean): string => {
+      const parts: string[] = []
+      if (includeLocal && localCompactPart) parts.push(localCompactPart)
+      parts.push(formatPoolPrimaryBarText(pool, compact))
+      if (pool.monitorOnlyTotal > 0 || pool.gpuHosts >= 2) {
+        parts.push(`监控${pool.monitoredHosts}机${pool.monitoredTotal}卡`)
+      }
+      if (offlineCount > 0) parts.push(`${offlineCount}离线`)
+      return `${alertPrefix}${parts.join(' · ')}`
     }
-  } else if (isMultiGpuHost && standardText.length > 48) {
-    chosenText = compactText
+
+    chosenText = buildPoolBar(false, true)
+    if (chosenText.length > 56) {
+      chosenText = buildPoolBar(true, true)
+    }
+    if (chosenText.length > 60) {
+      chosenText = buildPoolBar(true, false)
+    }
+  } else {
+    chosenText = `${alertPrefix}${nonGpuParts.join(' · ') || 'Host Resources'}`
   }
-  if (chosenText.length > 56 && isMultiGpuHost && clusterTotal > 0) {
-    chosenText = buildClusterAggregateText(true)
+
+  const tooltipLines: string[] = []
+  if (pool.monitoredTotal > 0) {
+    const primaryHeader = formatPoolPrimaryBarText(pool, false)
+    const monitorSuffix =
+      pool.monitorOnlyTotal > 0
+        ? `监控 ${pool.monitoredHosts}机 ${pool.monitoredTotal}卡 · 其余 ${pool.monitorOnlyTotal}卡仅监控`
+        : `监控 ${pool.monitoredHosts}机 ${pool.monitoredTotal}卡`
+    tooltipLines.push(`${primaryHeader} · ${monitorSuffix}`)
   }
+  tooltipLines.push(...schedulableLines)
+  if (monitorOnlyCompactItems.length >= 3) {
+    tooltipLines.push(`仅监控: ${monitorOnlyCompactItems.join(' · ')}`)
+  } else {
+    tooltipLines.push(...monitorOnlyDetailLines)
+  }
+  tooltipLines.push(...nonGpuLines)
+  tooltipLines.push(...offlineLines)
 
   // Orca enforces max 256 chars on statusBar.update tooltip — append alerts only within budget
   const MAX_TOOLTIP_LEN = 250

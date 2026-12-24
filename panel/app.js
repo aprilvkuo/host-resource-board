@@ -2,7 +2,7 @@
   'use strict'
 
   const REQUEST_TIMEOUT_MS = 20000
-  const SNAPSHOT_STORAGE_KEY = 'hrb.snapshot.v1'
+  const SNAPSHOT_STORAGE_KEY = 'hrb.snapshot.v2'
 
   const state = {
     snapshot: null,
@@ -11,7 +11,7 @@
     expandedHosts: Object.create(null), // host.id -> boolean
     openDetails: Object.create(null), // detailKey -> boolean
     filterOpen: false,
-    filterMode: 'all', // 'all' | 'schedulable' | 'alert' | 'gpu'
+    filterMode: 'all', // 'all' | 'pool' | 'schedulable' | 'alert'
     sortMode: 'default', // 'default' | 'idle' | 'vram'
     paused: false,
     watchdogTimer: null,
@@ -32,6 +32,13 @@
   function readCachedSnapshot() {
     try {
       if (typeof window === 'undefined' || !window.localStorage) return null
+      try {
+        if (typeof window.localStorage.removeItem === 'function') {
+          window.localStorage.removeItem('hrb.snapshot.v1')
+        }
+      } catch {
+        // ignore legacy key cleanup errors
+      }
       const raw = window.localStorage.getItem(SNAPSHOT_STORAGE_KEY)
       if (!raw) return null
       const parsed = JSON.parse(raw)
@@ -162,6 +169,111 @@
     return counts
   }
 
+  function isGpuPoolSchedulable(g) {
+    return Boolean(g && g.poolSchedulable === true)
+  }
+
+  function getGpuPolicyLabel(g) {
+    if (g && typeof g.poolPolicyLabel === 'string' && g.poolPolicyLabel.trim()) {
+      return g.poolPolicyLabel.trim()
+    }
+    return isGpuPoolSchedulable(g) ? '可支配' : '仅监控'
+  }
+
+  function summarizeHostPool(host) {
+    const gpus = (host && host.online && Array.isArray(host.nvidiaGpus)) ? host.nvidiaGpus : []
+    let schedulableTotal = 0
+    let schedulableIdle = 0
+    let schedulableInefficient = 0
+    let schedulableShareable = 0
+    let schedulableHighLoad = 0
+    let schedulableSaturated = 0
+
+    for (const g of gpus) {
+      if (!isGpuPoolSchedulable(g)) continue
+      schedulableTotal++
+      if (g.state === 'idle') schedulableIdle++
+      else if (g.state === 'inefficient') schedulableInefficient++
+      else if (g.state === 'shareable') schedulableShareable++
+      else if (g.state === 'high_load') schedulableHighLoad++
+      else if (g.state === 'saturated') schedulableSaturated++
+    }
+
+    return {
+      monitoredTotal: gpus.length,
+      schedulableTotal,
+      schedulableIdle,
+      schedulableInefficient,
+      schedulableShareable,
+      schedulableHighLoad,
+      schedulableSaturated,
+      schedulableAvailable: schedulableIdle + schedulableShareable,
+      monitorOnlyTotal: Math.max(0, gpus.length - schedulableTotal),
+      hasPoolGpus: schedulableTotal > 0
+    }
+  }
+
+  function isOfflinePoolHostLike(h) {
+    if (!h || h.online || h.isLocal || h.platform === 'macos') return false
+    const id = String(h.id || '').trim().toLowerCase()
+    const label = String(h.label || '').trim().toLowerCase()
+    return id === 'remote:gpu3' || id === 'remote:gpu224' || label === 'gpu3' || label === 'gpu224'
+  }
+
+  function summarizeClusterPool(hosts) {
+    let schedulableTotal = 0
+    let schedulableIdle = 0
+    let schedulableInefficient = 0
+    let schedulableShareable = 0
+    let schedulableHighLoad = 0
+    let schedulableSaturated = 0
+    let monitoredTotal = 0
+    let onlineHosts = 0
+    let gpuHosts = 0
+    let schedulableHosts = 0
+    let offlineSchedulableHosts = 0
+    const seenCanonical = new Set()
+
+    for (const h of hosts) {
+      if (!h.online) {
+        if (isOfflinePoolHostLike(h)) offlineSchedulableHosts++
+        continue
+      }
+      onlineHosts++
+      if (!Array.isArray(h.nvidiaGpus) || h.nvidiaGpus.length === 0) continue
+      gpuHosts++
+      const hp = summarizeHostPool(h)
+      monitoredTotal += hp.monitoredTotal
+      const canonical = h.gpuPool && h.gpuPool.canonicalHost
+      if (canonical && seenCanonical.has(canonical)) continue
+      if (canonical) seenCanonical.add(canonical)
+      schedulableTotal += hp.schedulableTotal
+      schedulableIdle += hp.schedulableIdle
+      schedulableInefficient += hp.schedulableInefficient
+      schedulableShareable += hp.schedulableShareable
+      schedulableHighLoad += hp.schedulableHighLoad
+      schedulableSaturated += hp.schedulableSaturated
+      if (hp.hasPoolGpus) schedulableHosts++
+    }
+
+    return {
+      schedulableTotal,
+      schedulableIdle,
+      schedulableInefficient,
+      schedulableShareable,
+      schedulableHighLoad,
+      schedulableSaturated,
+      schedulableAvailable: schedulableIdle + schedulableShareable,
+      monitoredTotal,
+      monitorOnlyTotal: Math.max(0, monitoredTotal - schedulableTotal),
+      monitoredHosts: hosts.length,
+      onlineHosts,
+      gpuHosts,
+      schedulableHosts,
+      offlineSchedulableHosts
+    }
+  }
+
   function formatGpuDist(counts) {
     const parts = []
     if (counts.idle > 0) parts.push(`${counts.idle} 空闲`)
@@ -240,36 +352,47 @@
     return gpus.some((g) => g.state === 'saturated' || g.state === 'high_load')
   }
 
+  function hostDefaultTier(host) {
+    const hp = summarizeHostPool(host)
+    if (hp.hasPoolGpus) return 0
+    if (host.isLocal && !(host.nvidiaGpus && host.nvidiaGpus.length > 0)) return 2
+    return 1
+  }
+
   function orderAndFilterHosts(hosts) {
-    // Default order: remote/GPU nodes first (preserving configured order), local non-GPU host last
+    // Default order: schedulable pool hosts first -> monitor-only GPU/remote hosts -> local non-GPU host
     const indexed = hosts.map((host, idx) => ({ host, idx }))
     let filtered = indexed
 
-    if (state.filterMode === 'schedulable') {
-      filtered = indexed.filter(({ host }) => {
-        if (!host.online || !host.nvidiaGpus || host.nvidiaGpus.length === 0) return false
-        const c = countGpuStates(host.nvidiaGpus)
-        return c.schedulable > 0
-      })
+    if (state.filterMode === 'pool') {
+      filtered = indexed.filter(({ host }) => summarizeHostPool(host).hasPoolGpus)
+    } else if (state.filterMode === 'schedulable') {
+      filtered = indexed.filter(({ host }) => summarizeHostPool(host).schedulableAvailable > 0)
     } else if (state.filterMode === 'alert') {
       filtered = indexed.filter(({ host }) => hasHostAlert(host))
-    } else if (state.filterMode === 'gpu') {
-      filtered = indexed.filter(({ host }) => !host.isLocal || (host.nvidiaGpus && host.nvidiaGpus.length > 0))
     }
 
     if (state.sortMode === 'default') {
       filtered.sort((a, b) => {
-        const aLocalNonGpu = a.host.isLocal && !(a.host.nvidiaGpus && a.host.nvidiaGpus.length > 0) ? 1 : 0
-        const bLocalNonGpu = b.host.isLocal && !(b.host.nvidiaGpus && b.host.nvidiaGpus.length > 0) ? 1 : 0
-        if (aLocalNonGpu !== bLocalNonGpu) return aLocalNonGpu - bLocalNonGpu
+        const aTier = hostDefaultTier(a.host)
+        const bTier = hostDefaultTier(b.host)
+        if (aTier !== bTier) return aTier - bTier
         return a.idx - b.idx
       })
     } else if (state.sortMode === 'idle') {
       filtered.sort((a, b) => {
+        const ap = summarizeHostPool(a.host)
+        const bp = summarizeHostPool(b.host)
+        if (bp.schedulableIdle !== ap.schedulableIdle) return bp.schedulableIdle - ap.schedulableIdle
+        if (bp.schedulableAvailable !== ap.schedulableAvailable) {
+          return bp.schedulableAvailable - ap.schedulableAvailable
+        }
+        if (Number(bp.hasPoolGpus) !== Number(ap.hasPoolGpus)) {
+          return Number(bp.hasPoolGpus) - Number(ap.hasPoolGpus)
+        }
         const ac = countGpuStates(a.host.nvidiaGpus || [])
         const bc = countGpuStates(b.host.nvidiaGpus || [])
         if (bc.idle !== ac.idle) return bc.idle - ac.idle
-        if (bc.schedulable !== ac.schedulable) return bc.schedulable - ac.schedulable
         return a.idx - b.idx
       })
     } else if (state.sortMode === 'vram') {
@@ -348,10 +471,10 @@
     if (!state.filterOpen) return ''
     const anyExpanded = hosts.some((h) => Boolean(state.expandedHosts[h.id]))
     const filters = [
-      { id: 'all', label: '全部' },
-      { id: 'schedulable', label: '可调度' },
-      { id: 'alert', label: '高载/告警' },
-      { id: 'gpu', label: '仅GPU' }
+      { id: 'all', label: '全部节点' },
+      { id: 'pool', label: '仅可支配' },
+      { id: 'schedulable', label: '可支配空卡' },
+      { id: 'alert', label: '高载/告警' }
     ]
     const sorts = [
       { id: 'default', label: '默认' },
@@ -388,53 +511,78 @@
         </div>
         <div class="filter-row">
           <span class="filter-meta mono">更新 ${escapeHtml(fmtTime(snap.collectedAt))} · 周期 ${snap.refreshIntervalSec || 15}s</span>
-          <span class="filter-meta mono">v0.5.1</span>
+          <span class="filter-meta mono">v0.6.0</span>
         </div>
       </div>
     `
   }
 
   function renderStatusBanner(hosts) {
-    const allGpus = []
-    for (const h of hosts) {
-      if (h.online && Array.isArray(h.nvidiaGpus)) {
-        for (const g of h.nvidiaGpus) allGpus.push(g)
-      }
-    }
+    const pool = summarizeClusterPool(hosts)
     const offlineCount = hosts.filter((h) => !h.online).length
     const onlineCount = hosts.length - offlineCount
 
-    if (allGpus.length > 0) {
-      const counts = countGpuStates(allGpus)
+    if (pool.monitoredTotal > 0) {
       const sqCls =
         offlineCount > 0
           ? 'sq-saturated'
-          : counts.idle > 0
-            ? 'sq-idle'
-            : counts.shareable > 0
-              ? 'sq-shareable'
-              : counts.inefficient > 0
-                ? 'sq-inefficient'
-                : 'sq-high-load'
+          : pool.schedulableTotal === 0
+            ? 'sq-muted'
+            : pool.schedulableIdle > 0
+              ? 'sq-idle'
+              : pool.schedulableShareable > 0
+                ? 'sq-shareable'
+                : pool.schedulableInefficient > 0
+                  ? 'sq-inefficient'
+                  : 'sq-high-load'
 
-      const subParts = [`${counts.idle} 空闲`, `${counts.shareable} 可共享`]
-      if (counts.inefficient > 0 && counts.shareable === 0) {
-        subParts.push(`${counts.inefficient} 低效`)
+      let headline = ''
+      if (pool.schedulableTotal === 0) {
+        headline =
+          pool.offlineSchedulableHosts > 0 ? '可支配节点离线' : '可支配 0 卡（均仅监控）'
+      } else if (pool.schedulableIdle > 0) {
+        headline = `可支配空闲 ${pool.schedulableIdle}/${pool.schedulableTotal}`
+      } else if (pool.schedulableShareable > 0) {
+        headline = `可支配 0 空 · ${pool.schedulableShareable} 可共享/${pool.schedulableTotal}`
+      } else {
+        headline = `可支配 ${pool.schedulableTotal} 卡占用`
       }
+
+      const rightParts = []
+      if (pool.schedulableIdle > 0 && pool.schedulableShareable > 0) {
+        rightParts.push(`+${pool.schedulableShareable} 可共享`)
+      }
+      if (pool.schedulableInefficient > 0) {
+        rightParts.push(`${pool.schedulableInefficient} 低效`)
+      }
+      const rightHtml = rightParts.map((p) => escapeHtml(p)).join('<span class="sep-dot">·</span>')
       const offlineHtml =
         offlineCount > 0
-          ? `<span class="sep-dot"> · </span><span class="status-offline-tag">${offlineCount} 离线</span>`
+          ? `${rightHtml ? '<span class="sep-dot">·</span>' : ''}<span class="status-offline-tag">${offlineCount} 离线</span>`
           : ''
-      const pausedHtml = state.paused ? `<span class="sep-dot"> · </span><span>已暂停</span>` : ''
+      const pausedHtml = state.paused
+        ? `${rightHtml || offlineHtml ? '<span class="sep-dot">·</span>' : ''}<span>已暂停</span>`
+        : ''
 
-      const subHtml = subParts.map((p) => escapeHtml(p)).join('<span class="sep-dot">·</span>')
+      const metaText =
+        pool.monitorOnlyTotal > 0
+          ? `监控 ${pool.monitoredHosts} 机 ${pool.monitoredTotal} 卡 · 其余 ${pool.monitorOnlyTotal} 卡仅监控`
+          : `监控 ${pool.monitoredHosts} 机 ${pool.monitoredTotal} 卡`
+
+      const bannerTip =
+        `可支配白名单：${pool.schedulableIdle} 空闲 · ${pool.schedulableShareable} 可共享 · ${pool.schedulableInefficient} 低效 · ${pool.schedulableHighLoad} 高载 · ${pool.schedulableSaturated} 饱和（共 ${pool.schedulableTotal} 卡）` +
+        `\n全集群监控：${pool.monitoredHosts} 机 ${pool.monitoredTotal} 卡（其余 ${pool.monitorOnlyTotal} 卡仅监控不调度）`
+
       return `
-        <section class="status-banner" data-morph-key="status-banner" title="${escapeHtml(formatGpuDist(counts))}">
-          <div class="status-banner-left">
-            <span class="status-sq ${sqCls}"></span>
-            <span class="status-headline mono">${counts.schedulable} / ${counts.total} 卡可调度</span>
+        <section class="status-banner" data-morph-key="status-banner" title="${escapeHtml(bannerTip)}">
+          <div class="status-banner-top">
+            <div class="status-banner-left">
+              <span class="status-sq ${sqCls}"></span>
+              <span class="status-headline mono">${escapeHtml(headline)}</span>
+            </div>
+            <div class="status-sub mono">${rightHtml}${offlineHtml}${pausedHtml}</div>
           </div>
-          <div class="status-sub mono">${subHtml}${offlineHtml}${pausedHtml}</div>
+          <div class="status-banner-meta mono">${escapeHtml(metaText)}</div>
         </section>
       `
     }
@@ -447,11 +595,13 @@
         : `${onlineCount} 在线`
     return `
       <section class="status-banner" data-morph-key="status-banner">
-        <div class="status-banner-left">
-          <span class="status-sq ${sqCls}"></span>
-          <span class="status-headline mono">${onlineCount} / ${hosts.length} 主机在线</span>
+        <div class="status-banner-top">
+          <div class="status-banner-left">
+            <span class="status-sq ${sqCls}"></span>
+            <span class="status-headline mono">${onlineCount} / ${hosts.length} 主机在线</span>
+          </div>
+          <div class="status-sub mono">${escapeHtml(rightMeta)}</div>
         </div>
-        <div class="status-sub mono">${escapeHtml(rightMeta)}</div>
       </section>
     `
   }
@@ -464,19 +614,26 @@
     const gpus = host.nvidiaGpus || []
     if (gpus.length > 0) {
       const counts = countGpuStates(gpus)
+      const hp = summarizeHostPool(host)
       const vramPct = hostVramPct(host)
-      let primary = ''
-      if (counts.idle > 0) {
-        primary = `<span class="t-idle">${counts.idle} 空闲</span>`
-      } else if (counts.shareable > 0) {
-        primary = `<span class="t-shareable">${counts.shareable} 可共享</span>`
-      } else if (counts.inefficient > 0) {
-        primary = `<span class="t-inefficient">${counts.inefficient} 低效</span>`
-      } else {
-        const cls = counts.saturated > 0 ? 't-danger' : 't-warn'
-        primary = `<span class="${cls}">0 空闲</span>`
+
+      if (hp.hasPoolGpus) {
+        let primary = ''
+        if (hp.schedulableIdle > 0) {
+          primary = `<span class="t-idle">${hp.schedulableIdle} 空闲</span>`
+        } else if (hp.schedulableShareable > 0) {
+          primary = `<span class="t-shareable">${hp.schedulableShareable} 可共享</span>`
+        } else if (hp.schedulableInefficient > 0) {
+          primary = `<span class="t-inefficient">${hp.schedulableInefficient} 低效</span>`
+        } else {
+          const cls = hp.schedulableSaturated > 0 ? 't-danger' : 't-warn'
+          primary = `<span class="${cls}">0 空闲</span>`
+        }
+        return `${primary}<span class="sep-dot">·</span><span>显存 ${vramPct}%</span>`
       }
-      return `${primary}<span class="sep-dot">·</span><span>显存 ${vramPct}%</span>`
+
+      const busyCount = Math.max(0, counts.total - counts.idle)
+      return `<span class="t-muted">${busyCount}/${counts.total} 占</span><span class="sep-dot">·</span><span>显存 ${vramPct}%</span>`
     }
 
     const cpuStr = host.cpu ? `CPU ${Math.round(host.cpu.usagePct)}%` : 'CPU --'
@@ -494,8 +651,14 @@
         : g.powerLimitW > 0
           ? Math.round((g.powerW / g.powerLimitW) * 100)
           : 0
+    const policyLabel = getGpuPolicyLabel(g)
     const lines = [
-      `GPU ${g.index} · ${g.stateLabel || g.state}`,
+      `GPU ${g.index} · ${g.stateLabel || g.state} · ${policyLabel}`,
+      g.poolPolicyReason
+        ? `策略：${g.poolPolicyReason}`
+        : isGpuPoolSchedulable(g)
+          ? '策略：GPU 池白名单 · 允许发起新任务'
+          : '策略：仅监控不调度',
       `算力 ${Math.round(g.utilPct)}% · 访存 ${memUtilPct}% · 显存 ${fmtVramPair(g.usedMiB, g.totalMiB)} (${Math.round(g.memPct)}%)`,
       `功耗 ${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W (${pwrPct}%) · 温度 ${Math.round(g.tempC)}°C`
     ]
@@ -523,13 +686,19 @@
 
     const gpus = host.nvidiaGpus || []
     if (gpus.length > 0) {
+      const hp = summarizeHostPool(host)
       return `
         <div class="gpu-matrix" aria-label="${gpus.length} GPUs">
           ${gpus
-            .map(
-              (g) =>
-                `<span class="gpu-seg ${gpuSegClass(g.state)}" data-morph-key="seg:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}"></span>`
-            )
+            .map((g) => {
+              const schedulable = isGpuPoolSchedulable(g)
+              const policyCls = schedulable
+                ? ''
+                : hp.hasPoolGpus
+                  ? ' is-excluded'
+                  : ' is-monitor-only'
+              return `<span class="gpu-seg ${gpuSegClass(g.state)}${policyCls}" data-morph-key="seg:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}"></span>`
+            })
             .join('')}
         </div>
       `
@@ -650,6 +819,7 @@
             <thead>
               <tr>
                 <th class="col-idx">卡</th>
+                <th class="col-policy">策略</th>
                 <th class="col-util">算力</th>
                 <th class="col-vram">显存</th>
                 <th class="col-pwr">功耗</th>
@@ -663,9 +833,19 @@
                   const tempCls = g.tempC >= 82 ? 't-danger' : g.tempC >= 74 ? 't-warn' : ''
                   const procText = shortGpuProcess(g)
                   const procCls = g.state === 'idle' && (!g.processes || g.processes.length === 0) ? 'gpu-proc-idle' : 'gpu-proc-text'
+                  const schedulable = isGpuPoolSchedulable(g)
+                  const policyLabel = getGpuPolicyLabel(g)
+                  const policyTagCls = schedulable
+                    ? 'is-pool'
+                    : policyLabel === '仅监控'
+                      ? 'is-monitor'
+                      : 'is-excluded'
+                  const rowCls = schedulable ? '' : 'gpu-row-monitor'
+                  const sqExtra = schedulable ? '' : ' is-monitor-only'
                   return `
-                    <tr data-morph-key="gpur:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}">
-                      <td class="col-idx mono"><span class="gpu-idx-cell"><span class="micro-sq ${gpuSqClass(g.state)}"></span>${g.index}</span></td>
+                    <tr class="${rowCls}" data-morph-key="gpur:${escapeHtml(host.id)}:${g.index}" title="${escapeHtml(buildGpuTooltip(g))}">
+                      <td class="col-idx mono"><span class="gpu-idx-cell"><span class="micro-sq ${gpuSqClass(g.state)}${sqExtra}"></span>${g.index}</span></td>
+                      <td class="col-policy"><span class="gpu-policy-tag ${policyTagCls}">${escapeHtml(policyLabel)}</span></td>
                       <td class="col-util mono">${Math.round(g.utilPct)}%</td>
                       <td class="col-vram mono">${escapeHtml(fmtVramPair(g.usedMiB, g.totalMiB))}</td>
                       <td class="col-pwr mono">${Math.round(g.powerW)}W</td>
@@ -796,9 +976,24 @@
   function renderHostItem(host, allHosts) {
     const expanded = Boolean(state.expandedHosts[host.id])
     const { name, spec } = parseHostDisplay(host, allHosts)
+    const gpus = host.online && Array.isArray(host.nvidiaGpus) ? host.nvidiaGpus : []
+    const hp = summarizeHostPool(host)
+    const isMonitorOnlyGpuHost = gpus.length > 0 && !hp.hasPoolGpus
+
+    let policyPillHtml = ''
+    if (gpus.length > 0) {
+      if (hp.hasPoolGpus) {
+        policyPillHtml = `<span class="policy-pill is-pool mono" title="可支配 ${hp.schedulableTotal} 张 · 仅监控/禁排 ${hp.monitorOnlyTotal} 张">可支配 ${hp.schedulableTotal}/${gpus.length}</span>`
+      } else {
+        policyPillHtml = `<span class="policy-pill is-monitor" title="整机仅监控不调度，不计入可支配空闲口径">仅监控</span>`
+      }
+    }
+
     const rightSummaryTip =
-      host.online && host.nvidiaGpus && host.nvidiaGpus.length > 0
-        ? formatGpuDist(countGpuStates(host.nvidiaGpus))
+      gpus.length > 0
+        ? hp.hasPoolGpus
+          ? `可支配 ${hp.schedulableIdle} 空闲 · ${hp.schedulableShareable} 可共享（共 ${hp.schedulableTotal}/${gpus.length} 卡）｜全机 ${formatGpuDist(countGpuStates(gpus))}`
+          : `仅监控不调度｜全机 ${formatGpuDist(countGpuStates(gpus))}`
         : host.hostname || host.label
 
     const detailHtml = expanded
@@ -810,13 +1005,14 @@
       : ''
 
     return `
-      <article class="host-item ${expanded ? 'is-expanded' : ''}" data-morph-key="host:${escapeHtml(host.id)}" data-host-id="${escapeHtml(host.id)}">
+      <article class="host-item ${expanded ? 'is-expanded' : ''} ${isMonitorOnlyGpuHost ? 'is-monitor-only' : ''}" data-morph-key="host:${escapeHtml(host.id)}" data-host-id="${escapeHtml(host.id)}">
         <button type="button" class="host-row-btn" data-toggle-host="${escapeHtml(host.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
           <div class="host-line1">
             <div class="host-ident">
               <span class="host-chevron">${expanded ? '▾' : '▸'}</span>
               <span class="host-name mono">${escapeHtml(name)}</span>
               <span class="host-spec">${escapeHtml(spec)}</span>
+              ${policyPillHtml}
             </div>
             <div class="host-summary mono" title="${escapeHtml(rightSummaryTip)}">
               ${renderHostSummaryRight(host)}
@@ -835,10 +1031,11 @@
       <footer class="legend-bar" data-morph-key="legend-bar">
         <div class="legend-items">
           <span class="legend-item"><span class="micro-sq sq-idle"></span>空闲</span>
-          <span class="legend-item"><span class="micro-sq sq-inefficient"></span>低效占卡</span>
-          <span class="legend-item"><span class="micro-sq sq-shareable"></span>可共享</span>
+          <span class="legend-item"><span class="micro-sq sq-inefficient"></span>低效</span>
+          <span class="legend-item"><span class="micro-sq sq-shareable"></span>共享</span>
           <span class="legend-item"><span class="micro-sq sq-high-load"></span>高载</span>
           <span class="legend-item"><span class="micro-sq sq-saturated"></span>饱和</span>
+          <span class="legend-item"><span class="micro-sq sq-monitor-legend"></span>仅监控</span>
         </div>
         <span class="legend-source mono">${a2 ? 'A2 4s 缓存' : '实时探针'}</span>
       </footer>

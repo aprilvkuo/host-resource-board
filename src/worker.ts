@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import './protocol'
-import { buildStatusBarSummary, clampNumber, GpuHistoryTracker } from './parsers'
+import { applyGpuPoolPolicyToSnapshot, buildStatusBarSummary, clampNumber, GpuHistoryTracker } from './parsers'
 import {
   buildExecEnv,
   collectBoardSnapshot,
@@ -24,7 +24,7 @@ export const BOOT_POLL_DELAY_MS = 150
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   remoteHosts:
-    'gpu3=gpu3_ali|gpu3, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81',
+    'gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70',
   refreshIntervalSec: 15,
   sshTimeoutSec: 6,
   localHostLabel: '',
@@ -141,8 +141,10 @@ export function readDiskSnapshotCache(
     ) {
       return null
     }
+    const hydrated = toStrictJson(candidate as BoardSnapshot)
+    applyGpuPoolPolicyToSnapshot(hydrated)
     return {
-      snapshot: toStrictJson(candidate as BoardSnapshot),
+      snapshot: hydrated,
       settingsKey: cachedSettingsKey
     }
   } catch {

@@ -98,8 +98,43 @@ export interface NvidiaGpuMetrics {
   stateLabel: string
   statusReason: string
   lowComputeDurationSec?: number
+  poolSchedulable: boolean
+  poolPolicyLabel?: string
+  poolPolicyReason?: string
   processes: GpuProcessInfo[]
   processSummary: string
+}
+
+export type GpuPoolCanonicalHost = 'gpu3' | 'gpu224' | null
+
+export interface HostGpuPoolSummary {
+  canonicalHost: GpuPoolCanonicalHost
+  schedulableTotal: number
+  schedulableIdle: number
+  schedulableInefficient: number
+  schedulableShareable: number
+  schedulableHighLoad: number
+  schedulableSaturated: number
+  schedulableAvailable: number
+  monitorOnlyTotal: number
+  monitoredTotal: number
+}
+
+export interface GpuPoolSummary {
+  schedulableTotal: number
+  schedulableIdle: number
+  schedulableInefficient: number
+  schedulableShareable: number
+  schedulableHighLoad: number
+  schedulableSaturated: number
+  schedulableAvailable: number
+  monitoredTotal: number
+  monitorOnlyTotal: number
+  monitoredHosts: number
+  onlineHosts: number
+  gpuHosts: number
+  schedulableHosts: number
+  offlineSchedulableHosts: number
 }
 
 export interface ProcessInfo {
@@ -150,6 +185,7 @@ export interface HostSnapshot {
   memory?: MemoryMetrics
   appleGpu?: AppleGpuMetrics
   nvidiaGpus?: NvidiaGpuMetrics[]
+  gpuPool?: HostGpuPoolSummary
   disks: DiskMetrics[]
   topCpuProcesses: ProcessInfo[]
   topMemProcesses: ProcessInfo[]
@@ -161,6 +197,7 @@ export interface BoardSnapshot {
   refreshIntervalSec: number
   hosts: HostSnapshot[]
   alerts: HostAlert[]
+  poolSummary?: GpuPoolSummary
 }
 
 export interface StatusBarSummary {
