@@ -597,13 +597,19 @@ export function parseGpuPoolLeasesSection(
   return out
 }
 
-export function parseGpuGateLocksSection(text: string): Map<number, GpuGateLockInfo> {
-  const map = new Map<number, GpuGateLockInfo>()
+interface ParsedGpuGateLockEntry {
+  minor: number
+  gpuUuid?: string
+  info: GpuGateLockInfo
+}
+
+function parseGpuGateLockEntries(text: string): ParsedGpuGateLockEntry[] {
+  const entries: ParsedGpuGateLockEntry[] = []
   const trimmed = (text || '').trim()
-  if (!trimmed) return map
+  if (!trimmed) return entries
   try {
     const parsed = JSON.parse(trimmed) as unknown
-    if (!Array.isArray(parsed)) return map
+    if (!Array.isArray(parsed)) return entries
     for (const item of parsed) {
       if (!item || typeof item !== 'object') continue
       const obj = item as Record<string, unknown>
@@ -617,14 +623,29 @@ export function parseGpuGateLocksSection(text: string): Map<number, GpuGateLockI
       const authSliceRaw = obj.authSlice ?? obj.auth_slice
       const authSlice =
         typeof authSliceRaw === 'string' && authSliceRaw.trim() ? authSliceRaw.trim() : undefined
-      map.set(minor, {
-        allowUid,
-        ...(allowUser ? { allowUser } : {}),
-        ...(authSlice ? { authSlice } : {})
+      const gpuUuidRaw = obj.gpuUuid ?? obj.gpu_uuid
+      const gpuUuid =
+        typeof gpuUuidRaw === 'string' && gpuUuidRaw.trim() ? gpuUuidRaw.trim() : undefined
+      entries.push({
+        minor,
+        ...(gpuUuid ? { gpuUuid } : {}),
+        info: {
+          allowUid,
+          ...(allowUser ? { allowUser } : {}),
+          ...(authSlice ? { authSlice } : {})
+        }
       })
     }
   } catch {
     // ignore malformed GPU_GATE_LOCKS JSON
+  }
+  return entries
+}
+
+export function parseGpuGateLocksSection(text: string): Map<number, GpuGateLockInfo> {
+  const map = new Map<number, GpuGateLockInfo>()
+  for (const entry of parseGpuGateLockEntries(text)) {
+    map.set(entry.minor, entry.info)
   }
   return map
 }
@@ -986,6 +1007,51 @@ export function parseMacProbeOutput(
   return host
 }
 
+const NVIDIA_SMI_ERROR_LINE_RE =
+  /^(?:unable to determine|failed to|nvidia-smi\b|error\b|warning\b)/i
+
+function isNvidiaSmiNoiseLine(line: string): boolean {
+  if (!line) return true
+  if (/no running/i.test(line)) return true
+  if (NVIDIA_SMI_ERROR_LINE_RE.test(line)) return true
+  if (/unable to determine the device handle/i.test(line)) return true
+  return false
+}
+
+function isValidNvidiaUuid(raw: string): boolean {
+  if (!raw || raw.startsWith('[')) return false
+  return !/[\s:]/.test(raw)
+}
+
+const NVIDIA_SMI_PLACEHOLDER_RE =
+  /^\[(?:n\/a|not supported|unknown error|error|insufficient permissions)\]$/i
+
+const NVIDIA_SMI_FATAL_CELL_RE =
+  /(?:\[unknown error\]|\[error\]|unknown error|\berr!\b|unable to determine)/i
+
+function isValidNvidiaTextField(raw: string): boolean {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return false
+  if (NVIDIA_SMI_PLACEHOLDER_RE.test(trimmed)) return false
+  if (/^(?:n\/a|none|unknown error)$/i.test(trimmed)) return false
+  if (/unable to determine/i.test(trimmed)) return false
+  return true
+}
+
+function parseRequiredNonNegNumber(raw: string): number | null {
+  const trimmed = (raw || '').trim()
+  if (!trimmed || NVIDIA_SMI_PLACEHOLDER_RE.test(trimmed)) return null
+  const n = Number(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+function parseOptionalNonNegNumber(raw: string): number {
+  const trimmed = (raw || '').trim()
+  if (!trimmed || NVIDIA_SMI_PLACEHOLDER_RE.test(trimmed)) return 0
+  const n = Number(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : 0
+}
+
 function parseProcStatLine(line: string): number[] | null {
   const m = line.trim().match(/^cpu\s+(.+)$/)
   if (!m) return null
@@ -1126,18 +1192,25 @@ export function parseLinuxProbeOutput(
   const dockerClients = parseDockerClientsSection(sec.DOCKER_CLIENTS || '')
   const dockerInspectById = parseDockerInspectSection(sec.GPU_DOCKER_INSPECT || '')
 
-  // GPU compute processes indexed by gpu_uuid
+  // GPU compute processes indexed by gpu_uuid (tolerates partial GPU dropout noise in GPU_PROCS / GPU_APPS)
   const procsByUuid = new Map<string, GpuProcessInfo[]>()
-  for (const rawLine of (sec.GPU_PROCS || '').split('\n')) {
+  const seenProcKeys = new Set<string>()
+  const rawGpuProcsText = [sec.GPU_PROCS, sec.GPU_APPS].filter(Boolean).join('\n')
+  for (const rawLine of rawGpuProcsText.split('\n')) {
     const line = rawLine.trim()
-    if (!line || /no running/i.test(line)) continue
+    if (isNvidiaSmiNoiseLine(line)) continue
     const cols = line.split(',').map((c) => c.trim())
     if (cols.length < 4) continue
     const uuid = cols[0]
-    const pid = Number(cols[1])
-    const rawProcName = cols[2]
-    const usedMiB = Number(cols[3]) || 0
-    if (!uuid || !Number.isFinite(pid)) continue
+    const pidStr = cols[1]
+    if (!isValidNvidiaUuid(uuid) || !/^[1-9]\d*$/.test(pidStr)) continue
+    const pid = Number(pidStr)
+    const procDedupKey = `${uuid}:${pid}`
+    if (seenProcKeys.has(procDedupKey)) continue
+    const rawProcName = cols.slice(2, -1).join(', ').trim()
+    if (!isValidNvidiaTextField(rawProcName)) continue
+    seenProcKeys.add(procDedupKey)
+    const usedMiB = parseOptionalNonNegNumber(cols[cols.length - 1])
     const pidInfo = pidMap.get(pid)
     const osUser = pidInfo?.user || 'unknown'
     const pre = preResolvedLaunchers.get(pid)
@@ -1207,31 +1280,59 @@ export function parseLinuxProbeOutput(
       leasesByGpuIdx.set(gIdx, list)
     }
   }
-  const gateLocksByMinor = parseGpuGateLocksSection(sec.GPU_GATE_LOCKS || '')
+  const gateLockEntries = parseGpuGateLockEntries(sec.GPU_GATE_LOCKS || '')
+  const gateLocksByUuid = new Map<string, GpuGateLockInfo>()
+  const gateLocksByMinorFallback = new Map<number, GpuGateLockInfo>()
+  for (const entry of gateLockEntries) {
+    if (entry.gpuUuid) {
+      gateLocksByUuid.set(entry.gpuUuid, entry.info)
+    } else {
+      gateLocksByMinorFallback.set(entry.minor, entry.info)
+    }
+  }
 
   // NVIDIA GPUs: index, uuid, name, util.gpu, util.mem, mem.used, mem.total, temp, power.draw, power.limit
+  // Strictly skips dropped-GPU error lines, rows containing NVML fatal errors, unreadable util/VRAM measurements
+  // (preventing a broken card from falsely appearing idle), non-numeric indices, truncated rows, and duplicate indices
+  // while preserving non-contiguous physical GPU indices (e.g. 0,1,2,3,4,6,7 when GPU 5 drops).
   const nvidiaGpus: NvidiaGpuMetrics[] = []
+  const seenGpuIndices = new Set<number>()
   for (const rawLine of (sec.GPU || '').split('\n')) {
     const line = rawLine.trim()
-    if (!line) continue
+    if (isNvidiaSmiNoiseLine(line)) continue
     const cols = line.split(',').map((c) => c.trim())
     if (cols.length < 10) continue
+    if (cols.some((c) => NVIDIA_SMI_FATAL_CELL_RE.test(c))) continue
+    if (!/^\d+$/.test(cols[0])) continue
     const index = Number(cols[0])
-    if (!Number.isFinite(index)) continue
+    if (!Number.isSafeInteger(index) || index < 0 || seenGpuIndices.has(index)) continue
     const uuid = cols[1]
     const name = cols[2]
-    const utilPct = Number(cols[3]) || 0
-    const memUtilPct = Number(cols[4]) || 0
-    const usedMiB = Number(cols[5]) || 0
-    const totalMiB = Math.max(1, Number(cols[6]) || 1)
-    const tempC = Number(cols[7]) || 0
-    const powerW = Number(cols[8]) || 0
-    const powerLimitW = Number(cols[9]) || 0
+    if (!isValidNvidiaUuid(uuid) || !isValidNvidiaTextField(name)) continue
+    const parsedUtilPct = parseRequiredNonNegNumber(cols[3])
+    const parsedUsedMiB = parseRequiredNonNegNumber(cols[5])
+    const parsedTotalMiB = parseRequiredNonNegNumber(cols[6])
+    if (
+      parsedUtilPct === null ||
+      parsedUsedMiB === null ||
+      parsedTotalMiB === null ||
+      parsedTotalMiB <= 0
+    ) {
+      continue
+    }
+    seenGpuIndices.add(index)
+    const utilPct = parsedUtilPct
+    const memUtilPct = parseOptionalNonNegNumber(cols[4])
+    const usedMiB = parsedUsedMiB
+    const totalMiB = parsedTotalMiB
+    const tempC = parseOptionalNonNegNumber(cols[7])
+    const powerW = parseOptionalNonNegNumber(cols[8])
+    const powerLimitW = parseOptionalNonNegNumber(cols[9])
     const memPct = round1((usedMiB / totalMiB) * 100)
     const powerPct = computePowerPct(powerW, powerLimitW)
     const processes = (procsByUuid.get(uuid) || []).sort((a, b) => b.usedMiB - a.usedMiB)
     const poolLeases = leasesByGpuIdx.get(index)
-    const gateLock = gateLocksByMinor.get(index)
+    const gateLock = gateLocksByUuid.get(uuid) ?? gateLocksByMinorFallback.get(index)
     const { state, label, reason } = classifyNvidiaGpu({
       utilPct,
       memUtilPct,

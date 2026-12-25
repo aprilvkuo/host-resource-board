@@ -36,7 +36,8 @@ DEFAULT_HOSTS = (
     "root@172.28.4.16,"
     "guohongjie@172.28.4.81,"
     "guohongjie@172.28.4.11,"
-    "guohongjie@172.28.4.70"
+    "guohongjie@172.28.4.70,"
+    "guohongjie@172.28.4.33"
 )
 
 DEFAULT_GPU_POOL_DB_PATH = "/mnt/disk2/guohongjie_home/Projects/system_dashboard/backend/adcc-public.sqlite3"
@@ -334,9 +335,11 @@ def build_linux_probe_script(cold_start: bool) -> str:
                 '    wait "$_p2" 2>/dev/null || true',
                 '    echo "===GPU==="',
                 '    cat "$_td/gpu" 2>/dev/null || true',
+                '    printf "\n"',
                 '    echo "===GPU_PROCS==="',
                 '    cat "$_td/procs" 2>/dev/null || true',
-                '    PIDS=$(awk -F"," \'{gsub(/ /, "", $2); if ($2 ~ /^[0-9]+$/) print $2}\' "$_td/procs" 2>/dev/null | sort -u | paste -sd, -)',
+                '    printf "\n"',
+                '    PIDS=$(awk -F"," \'{gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2); if (NF >= 4 && $1 != "" && index($1, "[") == 0 && $1 !~ /[ \t:]/ && $2 ~ /^[1-9][0-9]*$/) print $2}\' "$_td/procs" 2>/dev/null | sort -u | paste -sd, - || true)',
                 '    echo "===GPU_PID_INFO==="',
                 '    if [ -n "$PIDS" ]; then',
                 '      ps -o pid=,user:32=,args= -p "$PIDS" 2>/dev/null || true',
@@ -345,10 +348,11 @@ def build_linux_probe_script(cold_start: bool) -> str:
                 "  else",
                 '    echo "===GPU==="',
                 "    nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>/dev/null || true",
+                '    printf "\n"',
                 '    echo "===GPU_PROCS==="',
                 "    GP=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true)",
                 '    printf "%s\\n" "$GP"',
-                '    PIDS=$(printf "%s\\n" "$GP" | awk -F"," \'{gsub(/ /, "", $2); if ($2 ~ /^[0-9]+$/) print $2}\' | sort -u | paste -sd, -)',
+                '    PIDS=$(printf "%s\\n" "$GP" | awk -F"," \'{gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2); if (NF >= 4 && $1 != "" && index($1, "[") == 0 && $1 !~ /[ \t:]/ && $2 ~ /^[1-9][0-9]*$/) print $2}\' | sort -u | paste -sd, - || true)',
                 '    echo "===GPU_PID_INFO==="',
                 '    if [ -n "$PIDS" ]; then',
                 '      ps -o pid=,user:32=,args= -p "$PIDS" 2>/dev/null || true',
@@ -382,6 +386,146 @@ def is_valid_ssh_target(token: str) -> bool:
             return False
         return bool(SAFE_SSH_USER_RE.match(user) and SAFE_SSH_HOST_RE.match(host))
     return bool(SAFE_SSH_HOST_RE.match(token))
+
+
+NVIDIA_SMI_ERROR_LINE_RE = re.compile(
+    r"^(?:unable to determine|failed to|nvidia-smi\b|error\b|warning\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_nvidia_smi_noise_line(line: str) -> bool:
+    if not line:
+        return True
+    lower = line.lower()
+    if "no running" in lower or "unable to determine the device handle" in lower:
+        return True
+    return bool(NVIDIA_SMI_ERROR_LINE_RE.match(line))
+
+
+def _is_valid_nvidia_uuid(raw: str) -> bool:
+    if not raw or raw.startswith("["):
+        return False
+    return not bool(re.search(r"[\s:]", raw))
+
+
+NVIDIA_SMI_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:n/a|not supported|unknown error|error|insufficient permissions)\]$",
+    re.IGNORECASE,
+)
+NVIDIA_SMI_FATAL_CELL_RE = re.compile(
+    r"(?:\[unknown error\]|\[error\]|unknown error|\berr!\b|unable to determine)",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_nvidia_text_field(raw: str) -> bool:
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return False
+    if NVIDIA_SMI_PLACEHOLDER_RE.match(trimmed):
+        return False
+    lower = trimmed.lower()
+    if lower in ("n/a", "none", "unknown error") or "unable to determine" in lower:
+        return False
+    return True
+
+
+def _parse_required_non_neg_float(raw: str) -> float | None:
+    trimmed = (raw or "").strip()
+    if not trimmed or NVIDIA_SMI_PLACEHOLDER_RE.match(trimmed):
+        return None
+    try:
+        val = float(trimmed)
+    except ValueError:
+        return None
+    if val < 0 or val != val or val == float("inf"):
+        return None
+    return val
+
+
+def is_valid_nvidia_gpu_csv_line(raw_line: str) -> tuple[bool, int | None]:
+    line = (raw_line or "").strip()
+    if _is_nvidia_smi_noise_line(line):
+        return False, None
+    cols = [c.strip() for c in line.split(",")]
+    if len(cols) < 10:
+        return False, None
+    if any(NVIDIA_SMI_FATAL_CELL_RE.search(c) for c in cols):
+        return False, None
+    if not re.match(r"^\d+$", cols[0]):
+        return False, None
+    idx = int(cols[0])
+    if not _is_valid_nvidia_uuid(cols[1]) or not _is_valid_nvidia_text_field(cols[2]):
+        return False, None
+    util_pct = _parse_required_non_neg_float(cols[3])
+    used_mib = _parse_required_non_neg_float(cols[5])
+    total_mib = _parse_required_non_neg_float(cols[6])
+    if util_pct is None or used_mib is None or total_mib is None or total_mib <= 0:
+        return False, None
+    return True, idx
+
+
+def parse_valid_nvidia_proc_key(raw_line: str) -> tuple[str, str] | None:
+    line = (raw_line or "").strip()
+    if _is_nvidia_smi_noise_line(line):
+        return None
+    cols = [c.strip() for c in line.split(",")]
+    if len(cols) < 4:
+        return None
+    if not _is_valid_nvidia_uuid(cols[0]):
+        return None
+    if not re.match(r"^[1-9]\d*$", cols[1]):
+        return None
+    proc_name = ", ".join(cols[2:-1]).strip()
+    if not _is_valid_nvidia_text_field(proc_name):
+        return None
+    return (cols[0], cols[1])
+
+
+def is_valid_nvidia_proc_csv_line(raw_line: str) -> bool:
+    return parse_valid_nvidia_proc_key(raw_line) is not None
+
+
+def sanitize_gpu_probe_sections(stdout: str) -> str:
+    """Drop partial-GPU-failure noise and malformed CSV rows from ===GPU=== and ===GPU_PROCS===/===GPU_APPS===
+    while strictly preserving non-contiguous physical GPU indices (e.g. 0,1,2,3,4,6,7)."""
+    if not stdout:
+        return stdout
+    has_trailing_nl = stdout.endswith("\n")
+    out_lines: list[str] = []
+    current_sec = ""
+    seen_gpu_indices: set[int] = set()
+    seen_proc_keys: set[tuple[str, str]] = set()
+
+    for line in stdout.replace("\r\n", "\n").split("\n"):
+        if line.startswith("===") and line.endswith("===") and len(line) > 6:
+            key = line[3:-3]
+            if re.match(r"^[A-Z0-9_]+$", key):
+                current_sec = key
+                out_lines.append(line)
+                continue
+
+        if current_sec == "GPU":
+            ok_gpu, idx = is_valid_nvidia_gpu_csv_line(line)
+            if ok_gpu and idx is not None and idx not in seen_gpu_indices:
+                seen_gpu_indices.add(idx)
+                out_lines.append(line.strip())
+            continue
+
+        if current_sec in ("GPU_PROCS", "GPU_APPS"):
+            proc_key = parse_valid_nvidia_proc_key(line)
+            if proc_key is not None and proc_key not in seen_proc_keys:
+                seen_proc_keys.add(proc_key)
+                out_lines.append(line.strip())
+            continue
+
+        out_lines.append(line)
+
+    result = "\n".join(out_lines)
+    if has_trailing_nl and not result.endswith("\n"):
+        result += "\n"
+    return result
 
 
 def split_sections(raw: str) -> dict[str, str]:
@@ -910,6 +1054,9 @@ def normalize_pool_server_name(raw: str | None) -> str:
         "gpu70": "gpu70",
         "172.28.4.70": "gpu70",
         "ucloud-wlcb-gpu-070": "gpu70",
+        "gpu33": "gpu33",
+        "172.28.4.33": "gpu33",
+        "ucloud-wlcb-gpu-033": "gpu33",
     }
     return mapping.get(s, s)
 
@@ -1003,7 +1150,7 @@ def read_gpu_pool_leases(
 
 
 class SharedLeaseSnapshotCache:
-    """Shares one SQLite read across all 7 host workers (2s TTL) and preserves
+    """Shares one SQLite read across all host workers (2s TTL) and preserves
     last-known-good unexpired leases on transient SQLite lock/read errors."""
 
     def __init__(self, db_path: str, ttl_sec: float = 2.0) -> None:
@@ -1046,10 +1193,36 @@ class SharedLeaseSnapshotCache:
         return out
 
 
-def read_gpu_gate_locks(lock_dir: str = DEFAULT_GPU_GATE_LOCK_DIR) -> list[dict[str, Any]]:
+def read_nvidia_minor_to_uuid(proc_gpu_glob: str = "/proc/driver/nvidia/gpus/*/information") -> dict[int, str]:
+    """Read-only map of NVIDIA device minor -> GPU UUID from /proc/driver/nvidia/gpus/*/information."""
+    mapping: dict[int, str] = {}
+    for fp in sorted(glob.glob(proc_gpu_glob)):
+        try:
+            g_uuid = ""
+            g_minor: int | None = None
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("GPU UUID:"):
+                        g_uuid = ln.split(":", 1)[1].strip()
+                    elif ln.startswith("Device Minor:"):
+                        raw_m = ln.split(":", 1)[1].strip()
+                        if raw_m.isdigit():
+                            g_minor = int(raw_m)
+            if g_minor is not None and g_uuid:
+                mapping[g_minor] = g_uuid
+        except Exception:
+            continue
+    return mapping
+
+
+def read_gpu_gate_locks(
+    lock_dir: str = DEFAULT_GPU_GATE_LOCK_DIR,
+    minor_to_uuid: dict[int, str] | None = None,
+) -> list[dict[str, Any]]:
     """Read-only scan of /run/gpu-gate/lock-<minor>.json hardware gate locks."""
     if not lock_dir or not os.path.isdir(lock_dir):
         return []
+    uuid_map = read_nvidia_minor_to_uuid() if minor_to_uuid is None else minor_to_uuid
     locks: list[dict[str, Any]] = []
     for fp in sorted(glob.glob(os.path.join(lock_dir, "lock-*.json"))):
         try:
@@ -1072,6 +1245,8 @@ def read_gpu_gate_locks(lock_dir: str = DEFAULT_GPU_GATE_LOCK_DIR) -> list[dict[
                 "minor": minor,
                 "allowUid": allow_uid,
             }
+            if minor in uuid_map:
+                item["gpuUuid"] = uuid_map[minor]
             if allow_user:
                 item["allowUser"] = allow_user
             auth_slice = str(obj.get("auth_slice") or "").strip()
@@ -1506,6 +1681,7 @@ class ClusterCacheDaemon:
         )
 
         if ok and stdout_s:
+            stdout_s = sanitize_gpu_probe_sections(stdout_s)
             stdout_s, next_prev = synthesize_cpu_stat_section(stdout_s, prev_cpu)
             if next_prev:
                 self.prev_cpu_stat[target] = next_prev
@@ -1532,19 +1708,21 @@ class ClusterCacheDaemon:
         }
 
     def write_snapshot(self) -> None:
-        with self.state_lock:
-            payload = {
-                "schemaVersion": 1,
-                "generatedAt": int(time.time() * 1000),
-                "intervalSec": self.interval_sec,
-                "hosts": dict(self.host_entries),
-            }
-
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         cache_dir = os.path.dirname(self.cache_path)
         tmp_path = os.path.join(cache_dir, f".cluster-v1.json.{os.getpid()}.tmp")
 
+        # Hold write_lock while capturing state_lock snapshot so concurrent host workers
+        # can never overwrite a newer cluster-v1.json with an older in-flight snapshot.
         with self.write_lock:
+            with self.state_lock:
+                payload = {
+                    "schemaVersion": 1,
+                    "generatedAt": int(time.time() * 1000),
+                    "intervalSec": self.interval_sec,
+                    "hosts": dict(self.host_entries),
+                }
+
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             ensure_private_dir(cache_dir)
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:

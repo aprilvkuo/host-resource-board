@@ -522,7 +522,7 @@
         </div>
         <div class="filter-row">
           <span class="filter-meta mono">更新 ${escapeHtml(fmtTime(snap.collectedAt))} · 周期 ${snap.refreshIntervalSec || 15}s</span>
-          <span class="filter-meta mono">v0.7.0</span>
+          <span class="filter-meta mono">v0.8.0</span>
         </div>
       </div>
     `

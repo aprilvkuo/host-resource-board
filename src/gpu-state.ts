@@ -158,6 +158,7 @@ export function normalizePoolServerName(raw: string | undefined | null): string 
   if (host === 'gpu81' || host === '172.28.4.81' || host === 'ucloud-wlcb-gpu-081') return 'gpu81'
   if (host === 'gpu11' || host === '172.28.4.11' || host === 'ucloud-wlcb-gpu-011') return 'gpu11'
   if (host === 'gpu70' || host === '172.28.4.70' || host === 'ucloud-wlcb-gpu-070') return 'gpu70'
+  if (host === 'gpu33' || host === '172.28.4.33' || host === 'ucloud-wlcb-gpu-033') return 'gpu33'
   return host
 }
 
@@ -529,11 +530,13 @@ const GPU224_EXCLUDED_INDICES = new Set<number>([1])
 const EXPLICIT_MONITOR_ONLY_HOSTNAMES = new Set<string>([
   'ucloud-wlcb-gpu-011',
   'ucloud-wlcb-gpu-070',
+  'ucloud-wlcb-gpu-033',
   'ucloud-wlcb-gpu-016',
   'ucloud-wlcb-gpu-081',
   'ucloud-wlcb-gpu-052',
   'gpu11',
   'gpu70',
+  'gpu33',
   'gpu16',
   'gpu81',
   'gpu52',
@@ -544,6 +547,7 @@ const EXPLICIT_MONITOR_ONLY_HOSTNAMES = new Set<string>([
 const EXPLICIT_MONITOR_ONLY_IPS = new Set<string>([
   '172.28.4.11',
   '172.28.4.70',
+  '172.28.4.33',
   '172.28.4.16',
   '172.28.4.81',
   '172.28.4.52'

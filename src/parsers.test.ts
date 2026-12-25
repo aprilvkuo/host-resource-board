@@ -47,6 +47,7 @@ import {
   LINUX_LOCAL_MOUNTS_AWK,
   LINUX_PROBE_SCRIPT,
   MAC_FAST_PROBE_SCRIPT,
+  MAX_REMOTE_CONCURRENCY,
   mapWithConcurrency,
   parseHubCacheOutput,
   probeRemoteHost,
@@ -1658,6 +1659,7 @@ test('GPU pool whitelist strictly matches 11 cards (gpu3:0,1,4,5,6,7 + gpu224:0,
   for (const [label, ip, hostname] of [
     ['gpu11', '172.28.4.11', 'ucloud-wlcb-gpu-011'],
     ['gpu70', '172.28.4.70', 'ucloud-wlcb-gpu-070'],
+    ['gpu33', '172.28.4.33', 'ucloud-wlcb-gpu-033'],
     ['gpu16', '172.28.4.16', 'ucloud-wlcb-gpu-016'],
     ['gpu81', '172.28.4.81', 'ucloud-wlcb-gpu-081'],
     ['gpu52', '172.28.4.52', 'ucloud-wlcb-gpu-052'],
@@ -2523,4 +2525,349 @@ test('v0.7.0 Codex blind-review regressions: gateLock fail-closed without SQLite
   assert.equal(res.s1, 1)
   assert.equal(res.s2, 1, 'transient SQLite read error must retain last-known-good unexpired lease')
   assert.equal(res.s3, 0, 'retained lease must still expire once expiresAt <= now_utc')
+})
+
+test('v0.8.0 gpu33 monitor-only policy, dropped-GPU5 fault tolerance in ===GPU===/===GPU_PROCS===/===GPU_APPS===, and physical index alignment', () => {
+  assert.equal(MAX_REMOTE_CONCURRENCY, 8)
+  assert.equal(normalizePoolServerName('gpu33'), 'gpu33')
+  assert.equal(normalizePoolServerName('172.28.4.33'), 'gpu33')
+  assert.equal(normalizePoolServerName('ucloud-wlcb-gpu-033'), 'gpu33')
+
+  // Real gpu33 output with GPU 5 hardware-dropout error lines, [Unknown Error], non-numeric/empty indices, truncated rows, and duplicate index
+  const gpu33Raw = [
+    '===OS===',
+    'Linux',
+    '===HOST===',
+    'ucloud-wlcb-gpu-033',
+    '===CPU_INFO===',
+    '128',
+    'Model name: Intel(R) Xeon(R) Platinum 8468',
+    '===CPU_STAT===',
+    'cpu  1000 0 200 8800 0 0 0 0 0 0',
+    'cpu  1200 0 250 10550 0 0 0 0 0 0',
+    '===LOAD===',
+    '1.50 1.40 1.20 1/500 999',
+    '===UPTIME===',
+    '2419200.0 9999999.0',
+    '===MEM===',
+    'Mem: 1081847758848 108184775884 800000000000 1000000 173662982964 960000000000',
+    'Swap: 8589930496 0 8589930496',
+    '===DISK===',
+    'Filesystem 1024-blocks Used Available Capacity Mounted on',
+    '/dev/nvme0n1p2 500000000 120000000 380000000 24% /',
+    '===GPU===',
+    'Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error',
+    ', GPU-empty-idx, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 76.0, 700.0',
+    '5, [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error]',
+    '0, GPU-d048aa2c-c7e2-5aa9-92a1-1842983db03b, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 97.74, 700.00',
+    '1, GPU-e2321520-e239-d6e8-589d-f5ce182f97ae, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 76.07, 700.00',
+    '2, GPU-90b1b309-76c4-795b-5ad1-d94c1f789a85, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 76.38, 700.00',
+    '3, GPU-19a2e76f-1510-c7ba-9036-9d4d6350ece3, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 42, 75.79, 700.00',
+    '4, GPU-82e31d4c-a4d7-fc7b-e8c2-10eb0e56137f, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 31, 77.77, 700.00',
+    'truncated, line, only, four',
+    '6, GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, NVIDIA H100 80GB HBM3, 82, 48, 52000, 81559, 58, 340.00, 700.00',
+    '6, GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 77.32, 700.00',
+    '7, GPU-846f537a-961e-8ec9-2a3d-f77c5d9b671f, NVIDIA H100 80GB HBM3, 60, 35, 30000, 81559, 50, 260.00, 700.00',
+    '===GPU_PROCS===',
+    'Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error',
+    'Unable to determine, 9999, fake, 100',
+    'GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, 41001, /usr/bin/python3, 52000',
+    '===GPU_APPS===',
+    'Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error',
+    'GPU-846f537a-961e-8ec9-2a3d-f77c5d9b671f, 41002, /usr/bin/python3, 30000',
+    '===GPU_PID_INFO===',
+    '41001 root /usr/bin/python3 serve_vllm.py',
+    '41002 root /usr/bin/python3 train_h100.py',
+    '===GPU_PID_LAUNCHERS===',
+    JSON.stringify({
+      '41001': { launcherUser: 'lizhuoju', launcherSource: 'docker_rw_mount', containerName: 'ljy_ppt_v6.5_fix' },
+      '41002': { launcherUser: 'liujingyi', launcherSource: 'docker_name', containerName: 'liujingyi_env_v2' }
+    }),
+    '===PS_CPU===',
+    '41001 root 100.0 2.0 500000 python3',
+    '===PS_MEM===',
+    '41001 root 100.0 2.0 500000 python3'
+  ].join('\n')
+
+  const gpu33 = parseLinuxProbeOutput(gpu33Raw, {
+    id: 'remote:gpu33',
+    label: 'gpu33',
+    isLocal: false,
+    connectedVia: 'gpu3_ali → 172.28.4.33 · cache',
+    collectedAt: Date.parse('2026-12-25T08:00:00Z'),
+    durationMs: 240
+  })
+
+  assert.equal(gpu33.online, true)
+  assert.equal(gpu33.hostname, 'ucloud-wlcb-gpu-033')
+  assert.equal(gpu33.nvidiaGpus?.length, 7)
+  assert.deepEqual(gpu33.nvidiaGpus?.map((g) => g.index), [0, 1, 2, 3, 4, 6, 7])
+  assert.equal(gpu33.nvidiaGpus?.every((g) => g.poolSchedulable === false && g.poolPolicyLabel === '仅监控'), true)
+  assert.equal(gpu33.gpuPool?.canonicalHost, null)
+  assert.equal(gpu33.gpuPool?.schedulableTotal, 0)
+  assert.equal(gpu33.gpuPool?.monitorOnlyTotal, 7)
+
+  const byIdx = new Map(gpu33.nvidiaGpus!.map((g) => [g.index, g]))
+  assert.equal(byIdx.has(5), false)
+  // Processes & real launcher users must bind strictly to GPU 6 and GPU 7 (never shifted to 5/6)
+  assert.deepEqual(byIdx.get(6)?.launcherUsers, ['lizhuoju'])
+  assert.equal(byIdx.get(6)?.processes[0]?.containerName, 'ljy_ppt_v6.5_fix')
+  assert.deepEqual(byIdx.get(7)?.launcherUsers, ['liujingyi'])
+  assert.equal(byIdx.get(7)?.processes[0]?.containerName, 'liujingyi_env_v2')
+  assert.equal(byIdx.get(4)?.processes.length, 0)
+
+  // Verify gpu-pool lease & gateLock matching uses real physical index when a card is missing
+  const gpu3Dropped5Raw = gpu33Raw
+    .replace('ucloud-wlcb-gpu-033', 'ucloud-wlcb-gpu-003')
+    .replace('41001 root /usr/bin/python3 serve_vllm.py\n', '')
+    .replace('GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, 41001, /usr/bin/python3, 52000\n', '')
+    .replace('6, GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, NVIDIA H100 80GB HBM3, 82, 48, 52000, 81559, 58, 340.00, 700.00',
+      '6, GPU-2680e383-1a4a-9c24-6f74-33a82fa93ccd, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 32, 55.00, 400.00') +
+    '\n===GPU_POOL_LEASES===\n' +
+    JSON.stringify([
+      {
+        leaseId: 'lease_idx6_exact',
+        serverName: 'gpu3',
+        gpuIndices: [6],
+        owner: 'guohongjie',
+        taskName: 'rsi-exact-idx6',
+        exclusive: true,
+        reservedVramMiB: 65536,
+        expiresAt: '2026-12-25 10:00:00'
+      }
+    ]) +
+    '\n===GPU_GATE_LOCKS===\n' +
+    JSON.stringify([{ minor: 6, allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' }])
+
+  const gpu3Dropped5 = parseLinuxProbeOutput(gpu3Dropped5Raw, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali · cache',
+    collectedAt: Date.parse('2026-12-25T08:00:00Z'),
+    durationMs: 200
+  })
+  const g3ByIdx = new Map(gpu3Dropped5.nvidiaGpus!.map((g) => [g.index, g]))
+  assert.deepEqual(gpu3Dropped5.nvidiaGpus?.map((g) => g.index), [0, 1, 2, 3, 4, 6, 7])
+  assert.equal(g3ByIdx.get(6)?.state, 'leased', 'lease for index 6 must hit physical GPU 6 even when GPU 5 is missing')
+  assert.equal(g3ByIdx.get(6)?.gateLock?.allowUser, 'guohongjie')
+  assert.equal(g3ByIdx.get(4)?.state, 'idle')
+})
+
+test('v0.8.0 hrb-cache-daemon.py includes gpu33, sanitizes GPU 5 dropout noise, and tolerates non-zero nvidia-smi exit codes', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { dirname, resolve } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const daemonPath = resolve(rootDir, 'scripts/hrb-cache-daemon.py')
+
+  const pyScript = [
+    'import importlib.util, json, subprocess, sys',
+    'spec = importlib.util.spec_from_file_location("hrb_daemon", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'hosts = mod.parse_hosts_env(mod.DEFAULT_HOSTS)',
+    'nl = chr(10)',
+    'raw = nl.join([',
+    '  "===OS===", "Linux",',
+    '  "===HOST===", "ucloud-wlcb-gpu-033",',
+    '  "===GPU===",',
+    '  "Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error",',
+    '  "5, [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error]",',
+    '  "0, GPU-0, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 97.74, 700.00",',
+    '  "4, GPU-4, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 31, 77.77, 700.00",',
+    '  "6, GPU-6, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 77.32, 700.00",',
+    '  "6, GPU-6-dup, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 77.32, 700.00",',
+    '  "7, GPU-7, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 25, 78.81, 700.00",',
+    '  "===GPU_PROCS===",',
+    '  "Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error",',
+    '  "Unable to determine, 1234, fake, 100",',
+    '  "GPU-6, 42001, /usr/bin/python3, 40960",',
+    '  "===PS_CPU===", "42001 root 10.0 1.0 100000 python3"',
+    ']) + nl',
+    'clean = mod.sanitize_gpu_probe_sections(raw)',
+    'secs = mod.split_sections(clean)',
+    'gpu_lines = [l for l in secs.get("GPU", "").splitlines() if l.strip()]',
+    'proc_lines = [l for l in secs.get("GPU_PROCS", "").splitlines() if l.strip()]',
+    'awk_prog = \'{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); gsub(/^[ \\t]+|[ \\t]+$/, "", $2); if (NF >= 4 && $1 != "" && index($1, "[") == 0 && $1 !~ /[ \\t:]/ && $2 ~ /^[1-9][0-9]*$/) print $2}\'',
+    'gp_sample = nl.join([',
+    '  "Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error",',
+    '  "Unable to determine, 9999, fake, 100",',
+    '  "GPU-6, 42001, /usr/bin/python3, 40960"',
+    ']) + nl',
+    'awk_test = subprocess.run(["awk", "-F,", awk_prog], input=gp_sample, capture_output=True, text=True, check=True)',
+    'pids = ",".join(sorted({x.strip() for x in awk_test.stdout.splitlines() if x.strip()}))',
+    'print(json.dumps({"hosts": hosts, "norm33": mod.normalize_pool_server_name("172.28.4.33"), "gpuCount": len(gpu_lines), "gpuIndices": [int(l.split(",")[0].strip()) for l in gpu_lines], "procLines": proc_lines, "awkPids": pids}))'
+  ].join('\n')
+
+  const res = JSON.parse(execFileSync('python3', ['-c', pyScript, daemonPath], { encoding: 'utf8' })) as {
+    hosts: string[]
+    norm33: string
+    gpuCount: number
+    gpuIndices: number[]
+    procLines: string[]
+    awkPids: string
+  }
+
+  assert.equal(res.hosts.length, 8)
+  assert.ok(res.hosts.includes('guohongjie@172.28.4.33'))
+  assert.equal(res.norm33, 'gpu33')
+  assert.equal(res.gpuCount, 4)
+  assert.deepEqual(res.gpuIndices, [0, 4, 6, 7])
+  assert.deepEqual(res.procLines, ['GPU-6, 42001, /usr/bin/python3, 40960'])
+  assert.equal(res.awkPids, '42001')
+  assert.ok(LINUX_PROBE_SCRIPT.includes('2>/dev/null || true'))
+})
+
+test('v0.8.0 Codex blind-review regressions: reject unreadable util/VRAM GPUs, keep [bracket] proc names, deduplicate GPU_PROCS/GPU_APPS, match gate locks by gpuUuid, and survive nonzero unterminated nvidia-smi', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { chmodSync, writeFileSync } = await import('node:fs')
+  const { dirname, resolve } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const daemonPath = resolve(rootDir, 'scripts/hrb-cache-daemon.py')
+
+  // P1: GPU row with [Unknown Error]/[N/A] util or memory.used MUST be rejected (NEVER misclassified as idle!)
+  // P2-2: process name starting with '[' like '[worker] trainer' MUST be preserved
+  // P2-3: duplicate (uuid, pid) across ===GPU_PROCS=== and ===GPU_APPS=== MUST be deduplicated
+  // P2-4: gate lock with gpuUuid MUST match physical GPU by UUID even when minor != index
+  const raw = [
+    '===OS===',
+    'Linux',
+    '===HOST===',
+    'ucloud-wlcb-gpu-003',
+    '===CPU_INFO===',
+    '128',
+    'Model name: AMD EPYC',
+    '===CPU_STAT===',
+    'cpu  100 0 50 850 0 0 0 0 0 0',
+    'cpu  200 0 100 1700 0 0 0 0 0 0',
+    '===LOAD===',
+    '1.0 1.0 1.0',
+    '===UPTIME===',
+    '3600.0 0.0',
+    '===MEM===',
+    'Mem: 1000000000 200000000 800000000 0 0 800000000',
+    '===DISK===',
+    '/dev/nvme0n1 1000000 100000 900000 10% /',
+    '===GPU===',
+    // P1 repro: valid totalMiB 81920, but [Unknown Error] / [N/A] util & memory.used -> MUST be dropped!
+    '5, GPU-bad-5, NVIDIA H100 80GB HBM3, [Unknown Error], [N/A], [N/A], 81920, [N/A], [N/A], [N/A]',
+    // Another P1 repro: [N/A] memory.used without [Unknown Error] -> MUST be dropped!
+    '4, GPU-bad-4, NVIDIA H100 80GB HBM3, 0, 0, [N/A], 81920, 30, 50, 400',
+    // Healthy GPU 6 with valid util/VRAM and [N/A] optional power -> MUST be kept!
+    '6, GPU-good-6, NVIDIA A100-SXM4-80GB, 45, [N/A], 20480, 81920, 52, [N/A], [N/A]',
+    // Healthy GPU 7 idle hardware + gate lock matched via gpuUuid (minor=8 != index=7)
+    '7, GPU-good-7, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 32, 55, 400',
+    '===GPU_PROCS===',
+    'GPU-good-6, 4321, [worker] trainer, 20480',
+    '===GPU_APPS===',
+    'GPU-good-6, 4321, [worker] trainer, 20480',
+    '===GPU_PID_INFO===',
+    '4321 alice [worker] trainer --lr 1e-4',
+    '===GPU_GATE_LOCKS===',
+    JSON.stringify([
+      { minor: 8, gpuUuid: 'GPU-good-7', allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' },
+      { minor: 6, gpuUuid: 'GPU-other-card', allowUid: 1008, allowUser: 'zhangzhendong', authSlice: 'gpu-pool-auth.slice' }
+    ])
+  ].join('\n')
+
+  const host = parseLinuxProbeOutput(raw, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali',
+    collectedAt: Date.parse('2026-12-25T08:00:00Z'),
+    durationMs: 120
+  })
+
+  assert.deepEqual(host.nvidiaGpus?.map((g) => g.index), [6, 7], 'unreadable GPUs 4 & 5 must be dropped, never idle')
+  const gpu6 = host.nvidiaGpus!.find((g) => g.index === 6)!
+  const gpu7 = host.nvidiaGpus!.find((g) => g.index === 7)!
+  assert.equal(gpu6.processes.length, 1, 'duplicate (uuid, pid) across GPU_PROCS & GPU_APPS must be deduplicated')
+  assert.equal(gpu6.processes[0].name, '[worker] trainer', 'bracket-prefixed valid process name must be preserved')
+  assert.equal(gpu6.gateLock, undefined, 'lock with different gpuUuid must NOT misbind onto index 6')
+  assert.equal(gpu7.state, 'leased', 'lock with matching gpuUuid must bind to GPU 7 even when minor=8 != index=7')
+  assert.equal(gpu7.gateLock?.allowUser, 'guohongjie')
+  assert.equal(host.gpuPool?.schedulableIdle, 0)
+  assert.equal(host.gpuPool?.schedulableLeased, 1)
+
+  // Real shell execution test with stub nvidia-smi returning exit code 6 + unterminated partial line (no trailing \n)
+  const stubDir = mkdtempSync(join(tmpdir(), 'hrb-stub-nv-'))
+  try {
+    const stubPath = join(stubDir, 'nvidia-smi')
+    writeFileSync(
+      stubPath,
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *--query-gpu=*)',
+        '    printf "Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error\\n"',
+        '    printf "0, GPU-stub-0, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 97.7, 700.0\\n"',
+        '    printf "6, GPU-stub-6, NVIDIA H100 80GB HBM3, 50, 20, 20480, 81559, 55, 250.0, 700.0\\n"',
+        '    printf "7, truncated_without_newline"',
+        '    exit 6',
+        '    ;;',
+        '  *--query-compute-apps=*)',
+        '    printf "Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error\\n"',
+        '    printf "GPU-stub-6, 4321, [worker] trainer, 20480"',
+        '    exit 6',
+        '    ;;',
+        'esac',
+        'exit 6',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    chmodSync(stubPath, 0o755)
+
+    // 1. Test src/probes.ts LINUX_PROBE_SCRIPT directly against stub nvidia-smi
+    const tsProbeOut = execFileSync('/bin/sh', ['-s'], {
+      input: LINUX_PROBE_SCRIPT,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${stubDir}:${process.env.PATH || '/usr/bin:/bin'}` }
+    })
+    assert.ok(tsProbeOut.includes('\n===GPU_PROCS===\n'), '===GPU_PROCS=== must start on its own line despite unterminated GPU row')
+    const tsHost = parseLinuxProbeOutput(tsProbeOut, {
+      id: 'remote:gpu33',
+      label: 'gpu33',
+      isLocal: false,
+      connectedVia: 'gpu3_ali → 172.28.4.33',
+      collectedAt: Date.parse('2026-12-25T08:00:00Z'),
+      durationMs: 100
+    })
+    assert.deepEqual(tsHost.nvidiaGpus?.map((g) => g.index), [0, 6])
+    assert.equal(tsHost.nvidiaGpus?.[1].processes.length, 1)
+    assert.equal(tsHost.nvidiaGpus?.[1].processes[0].name, '[worker] trainer')
+
+    // 2. Test scripts/hrb-cache-daemon.py PROBE_SCRIPT_WARM + sanitize_gpu_probe_sections against stub nvidia-smi
+    const pyCheck = [
+      'import importlib.util, json, os, subprocess, sys',
+      'spec = importlib.util.spec_from_file_location("hrb_daemon", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      'env = os.environ.copy()',
+      'env["PATH"] = sys.argv[2] + ":" + env.get("PATH", "/usr/bin:/bin")',
+      'r = subprocess.run(["/bin/sh", "-s"], input=mod.PROBE_SCRIPT_WARM, text=True, capture_output=True, env=env)',
+      'clean = mod.sanitize_gpu_probe_sections(r.stdout)',
+      'secs = mod.split_sections(clean)',
+      'gpu_lines = [l for l in secs.get("GPU", "").splitlines() if l.strip()]',
+      'proc_lines = [l for l in secs.get("GPU_PROCS", "").splitlines() if l.strip()]',
+      'print(json.dumps({"rc": r.returncode, "hasProcHeader": (chr(10) + "===GPU_PROCS===" + chr(10)) in r.stdout, "hasPidHeader": (chr(10) + "===GPU_PID_INFO===" + chr(10)) in r.stdout, "gpuIndices": [int(l.split(",")[0].strip()) for l in gpu_lines], "procLines": proc_lines}))'
+    ].join('\n')
+    const pyRes = JSON.parse(execFileSync('python3', ['-c', pyCheck, daemonPath, stubDir], { encoding: 'utf8' })) as {
+      rc: number
+      hasProcHeader: boolean
+      hasPidHeader: boolean
+      gpuIndices: number[]
+      procLines: string[]
+    }
+    assert.equal(pyRes.rc, 0, 'daemon probe script must exit 0 even when nvidia-smi exits 6')
+    assert.equal(pyRes.hasProcHeader, true)
+    assert.equal(pyRes.hasPidHeader, true)
+    assert.deepEqual(pyRes.gpuIndices, [0, 6])
+    assert.deepEqual(pyRes.procLines, ['GPU-stub-6, 4321, [worker] trainer, 20480'])
+  } finally {
+    rmSync(stubDir, { recursive: true, force: true })
+  }
 })

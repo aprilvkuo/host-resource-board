@@ -5,7 +5,7 @@ import { assert, test } from 'orca/testing'
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings and 7 remote hosts for v0.7.0', async () => {
+test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings and 8 remote hosts for v0.8.0', async () => {
   const raw = await readFile(resolve(ROOT_DIR, 'orca-plugin.json'), 'utf8')
   const manifest = JSON.parse(raw) as {
     version: string
@@ -13,7 +13,7 @@ test('orca-plugin.json stays on minimal settings:own capability with exact 5 set
     contributes: { settings: Array<{ key: string; default?: unknown }> }
   }
 
-  assert.equal(manifest.version, '0.7.0')
+  assert.equal(manifest.version, '0.8.0')
   assert.deepEqual(manifest.capabilities, [{ kind: 'settings:own' }])
   assert.deepEqual(
     manifest.contributes.settings.map((s) => s.key),
@@ -27,7 +27,8 @@ test('orca-plugin.json stays on minimal settings:own capability with exact 5 set
     'gpu16=gpu3_ali|gpu3>root@172.28.4.16',
     'gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81',
     'gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11',
-    'gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70'
+    'gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70',
+    'gpu33=gpu3_ali|gpu3>guohongjie@172.28.4.33'
   ]) {
     assert.ok(remoteHostsDefault.includes(token), `remoteHosts default must include ${token}`)
   }
@@ -88,7 +89,7 @@ test('panel implements Plan A Linear declutter architecture and Matte Obsidian d
     'readCachedSnapshot',
     'writeCachedSnapshot',
     'localStorage',
-    'v0.7.0',
+    'v0.8.0',
     'policy-pill',
     'is-monitor-only',
     'is-excluded',
@@ -496,4 +497,134 @@ test('panel runtime renders penetrated Docker launcher users, host user summary,
   assert.ok(capturedHtml.includes('rsi-ntl-w20-bicluster'))
   assert.ok(capturedHtml.includes('rsi-ntl-w19-gemma3-27b'))
   assert.ok(capturedHtml.includes('gpu-gate-badge'))
+})
+
+test('v0.8.0 panel runtime renders 9-host 58-GPU cluster including gpu33 7xH100 with non-contiguous indices [0,1,2,3,4,6,7]', async () => {
+  const js = await readFile(resolve(ROOT_DIR, 'panel/app.js'), 'utf8')
+  const { runInNewContext } = await import('node:vm')
+
+  const makeGpu = (
+    index: number,
+    name: string,
+    state: string,
+    poolSchedulable: boolean,
+    poolPolicyLabel: string
+  ) => ({
+    index,
+    name,
+    utilPct: state === 'idle' ? 0 : 88,
+    memUtilPct: state === 'idle' ? 0 : 50,
+    usedMiB: state === 'idle' ? 0 : 40960,
+    totalMiB: 81559,
+    memPct: state === 'idle' ? 0 : 50.2,
+    tempC: state === 'idle' ? 27 : 64,
+    powerW: state === 'idle' ? 76 : 320,
+    powerLimitW: 700,
+    powerPct: state === 'idle' ? 10.9 : 45.7,
+    state,
+    stateLabel: state === 'idle' ? '完全空闲' : '高负载计算',
+    statusReason: state === 'idle' ? '无任务运行 · 显存余 100%' : '算力 88%',
+    poolSchedulable,
+    poolPolicyLabel,
+    poolPolicyReason: poolSchedulable ? 'GPU 池白名单 · 允许发起新任务' : '整机仅监控不调度 · 禁止发起新任务',
+    processes: [],
+    processSummary: state === 'idle' ? '空闲' : 'train.py'
+  })
+
+  const gpu3Gpus = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
+    const excluded = i === 2 || i === 3
+    const st = i === 0 || i === 4 || excluded ? 'idle' : 'high_load'
+    return makeGpu(i, 'NVIDIA A100-SXM4-80GB', st, !excluded, excluded ? '禁排' : '可支配')
+  })
+  const gpu224Gpus = [0, 1, 2, 3, 4, 5].map((i) =>
+    makeGpu(i, 'NVIDIA GeForce RTX 3090', i === 1 ? 'idle' : 'high_load', i !== 1, i === 1 ? '常驻 Qwen4' : '可支配')
+  )
+  const makeMon = (indices: number[], model = 'NVIDIA A100-SXM4-80GB') =>
+    indices.map((i) => makeGpu(i, model, 'idle', false, '仅监控'))
+  const gpu33Gpus = makeMon([0, 1, 2, 3, 4, 6, 7], 'NVIDIA H100 80GB HBM3')
+
+  const mockSnapshot = {
+    collectedAt: 1798200000000,
+    refreshIntervalSec: 15,
+    alerts: [],
+    hosts: [
+      { id: 'local', label: 'Mac mini (M4)', isLocal: true, platform: 'macos', online: true, hostname: 'mac-mini.local', collectedAt: 1798200000000, durationMs: 80, cpu: { usagePct: 10, idlePct: 90, cores: 10, model: 'Apple M4', loadAvg: [1.0, 1.0, 1.0] }, memory: { totalBytes: 17179869184, usedBytes: 8589934592, usedPct: 50, freeBytes: 8589934592, swapTotalBytes: 0, swapUsedBytes: 0, swapUsedPct: 0 }, disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu3', label: 'gpu3', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-003', connectedVia: 'gpu3_ali · cache', collectedAt: 1798200000000, durationMs: 200, nvidiaGpus: gpu3Gpus, disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu224', label: 'gpu224', isLocal: false, platform: 'linux', online: true, hostname: 'm7-model-gpu16', connectedVia: 'gpu3_ali → 172.27.128.224 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: gpu224Gpus, disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu52', label: 'gpu52', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-052', connectedVia: 'gpu3_ali → 172.28.4.52 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: makeMon([0, 1, 2, 3, 4, 5], 'NVIDIA H100 80GB HBM3'), disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu16', label: 'gpu16', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-016', connectedVia: 'gpu3_ali → 172.28.4.16 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: makeMon([0, 1, 2, 3, 4, 5, 6]), disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu81', label: 'gpu81', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-081', connectedVia: 'gpu3_ali → 172.28.4.81 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: makeMon([0, 1, 2, 3, 4, 5, 6, 7]), disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu11', label: 'gpu11', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-011', connectedVia: 'gpu3_ali → 172.28.4.11 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: makeMon([0, 1, 2, 3, 4, 5, 6, 7]), disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu70', label: 'gpu70', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-070', connectedVia: 'gpu3_ali → 172.28.4.70 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: makeMon([0, 1, 2, 3, 4, 5, 6, 7]), disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] },
+      { id: 'remote:gpu33', label: 'gpu33', isLocal: false, platform: 'linux', online: true, hostname: 'ucloud-wlcb-gpu-033', connectedVia: 'gpu3_ali → 172.28.4.33 · cache', collectedAt: 1798200000000, durationMs: 210, nvidiaGpus: gpu33Gpus, disks: [], topCpuProcesses: [], topMemProcesses: [], alerts: [] }
+    ]
+  }
+
+  let capturedHtml = ''
+  const clickListeners: Array<(ev: unknown) => void> = []
+  const fakeRoot = {
+    firstChild: null,
+    addEventListener(evt: string, fn: (ev: unknown) => void) {
+      if (evt === 'click') clickListeners.push(fn)
+    },
+    insertBefore() {},
+    removeChild() {}
+  }
+  const fakeDocument = {
+    visibilityState: 'visible',
+    getElementById(id: string) {
+      return id === 'app' ? fakeRoot : null
+    },
+    querySelector() {
+      return null
+    },
+    createElement(tag: string) {
+      if (tag === 'template') {
+        return {
+          set innerHTML(v: string) {
+            capturedHtml = v
+          },
+          content: { childNodes: [] }
+        }
+      }
+      return {}
+    },
+    addEventListener() {}
+  }
+  const fakeWindow: Record<string, unknown> = {
+    localStorage: { getItem: () => null, setItem: () => {} },
+    orca: {
+      on() {},
+      plugin: {
+        on() {},
+        async request() {
+          return mockSnapshot
+        }
+      }
+    }
+  }
+
+  runInNewContext(js, { window: fakeWindow, document: fakeDocument, setTimeout: () => 1, clearTimeout: () => {}, console })
+  await new Promise((r) => setTimeout(r, 15))
+
+  assert.ok(!/\sstyle\s*=/i.test(capturedHtml), 'collapsed HTML must have zero inline style=')
+  assert.ok(capturedHtml.includes('可支配空闲 2/11'), 'gpu33 idle cards must NOT leak into schedulable idle')
+  assert.ok(capturedHtml.includes('监控 9 机 58 卡 · 其余 47 卡仅监控'))
+  assert.ok(capturedHtml.includes('data-host-id="remote:gpu33"'))
+  assert.ok(capturedHtml.includes('7×H100'))
+  assert.ok(capturedHtml.includes('data-morph-key="seg:remote:gpu33:4"'))
+  assert.ok(!capturedHtml.includes('data-morph-key="seg:remote:gpu33:5"'), 'dropped GPU 5 must not have a fake segment')
+  assert.ok(capturedHtml.includes('data-morph-key="seg:remote:gpu33:6"'))
+  assert.ok(capturedHtml.includes('data-morph-key="seg:remote:gpu33:7"'))
+
+  // Expand gpu33 and verify non-contiguous table row indices [0,1,2,3,4,6,7]
+  const fakeTarget = {
+    closest: () => ({ getAttribute: (k: string) => (k === 'data-toggle-host' ? 'remote:gpu33' : null) })
+  }
+  for (const fn of clickListeners) fn({ target: fakeTarget })
+  assert.ok(!/\sstyle\s*=/i.test(capturedHtml), 'expanded HTML must have zero inline style=')
+  for (const idx of [0, 1, 2, 3, 4, 6, 7]) {
+    assert.ok(capturedHtml.includes(`data-morph-key="gpur:remote:gpu33:${idx}"`), `missing row for GPU ${idx}`)
+  }
+  assert.ok(!capturedHtml.includes('data-morph-key="gpur:remote:gpu33:5"'), 'GPU 5 row must remain absent')
 })

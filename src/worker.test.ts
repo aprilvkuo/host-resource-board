@@ -240,13 +240,13 @@ test('worker isolates offline remote host without failing local host snapshot', 
   await worker.deactivate()
 })
 
-test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 + gpu81 + gpu11 + gpu70) and applies GPU pool policy', async () => {
+test('worker collects 9 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 + gpu81 + gpu11 + gpu70 + gpu33) and applies GPU pool policy with dropped-GPU tolerance', async () => {
   let cleanup: (() => void) | null = null
   const host = mockHost({
     capabilities: ['settings:own'],
     settings: {
       remoteHosts:
-        'gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70',
+        'gpu3=gpu3_ali|gpu3, gpu224=gpu3_ali|gpu3>root@172.27.128.224, gpu52=gpu3_ali|gpu3>guohongjie@172.28.4.52, gpu16=gpu3_ali|gpu3>root@172.28.4.16, gpu81=gpu3_ali|gpu3>guohongjie@172.28.4.81, gpu11=gpu3_ali|gpu3>guohongjie@172.28.4.11, gpu70=gpu3_ali|gpu3>guohongjie@172.28.4.70, gpu33=gpu3_ali|gpu3>guohongjie@172.28.4.33',
       refreshIntervalSec: 15,
       sshTimeoutSec: 6,
       localHostLabel: '',
@@ -306,6 +306,30 @@ test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 
                 stderr: ''
               }
             }
+            if (args.includes('guohongjie@172.28.4.33')) {
+              const gpu33GpuBlock = [
+                'Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error',
+                '0, GPU-33-0, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 97.7, 700.0',
+                '1, GPU-33-1, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 76.1, 700.0',
+                '2, GPU-33-2, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 76.4, 700.0',
+                '3, GPU-33-3, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 42, 75.8, 700.0',
+                '4, GPU-33-4, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 31, 77.8, 700.0',
+                '6, GPU-33-6, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 27, 77.3, 700.0',
+                '7, GPU-33-7, NVIDIA H100 80GB HBM3, 0, 0, 0, 81559, 25, 78.8, 700.0'
+              ].join('\n')
+              return {
+                stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-033')
+                  .replace(
+                    '0, GPU-1, NVIDIA A100-SXM4-80GB, 85, 50, 40960, 81920, 62, 280.0, 400.0\n1, GPU-2, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 31, 60.0, 400.0',
+                    gpu33GpuBlock
+                  )
+                  .replace(
+                    'GPU-1, 5001, /usr/bin/python3, 40960',
+                    'Unable to determine the device handle for GPU5: 0000:AB:00.0: Unknown Error'
+                  ),
+                stderr: ''
+              }
+            }
             return { stdout: MOCK_LINUX_OUT.replace('gpu3-test', 'ucloud-wlcb-gpu-003'), stderr: '' }
           }
           return { stdout: '', stderr: '' }
@@ -319,7 +343,7 @@ test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 
 
   const worker = await mountWorker(mockMain, { host })
   const snap = (await worker.request('resources.snapshot', { force: true })) as BoardSnapshot
-  assert.equal(snap.hosts.length, 8)
+  assert.equal(snap.hosts.length, 9)
   assert.equal(snap.hosts[0].isLocal, true)
   assert.equal(snap.hosts[1].label, 'gpu3')
   assert.equal(snap.hosts[1].connectedVia, 'gpu3_ali')
@@ -334,14 +358,20 @@ test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 
   assert.equal(snap.hosts[7].label, 'gpu70')
   assert.equal(snap.hosts[7].hostname, 'ucloud-wlcb-gpu-070')
   assert.equal(snap.hosts[7].connectedVia, 'gpu3_ali → 172.28.4.70')
+  assert.equal(snap.hosts[8].label, 'gpu33')
+  assert.equal(snap.hosts[8].hostname, 'ucloud-wlcb-gpu-033')
+  assert.equal(snap.hosts[8].connectedVia, 'gpu3_ali → 172.28.4.33')
+  assert.equal(snap.hosts[8].online, true)
+  assert.deepEqual(snap.hosts[8].nvidiaGpus?.map((g) => g.index), [0, 1, 2, 3, 4, 6, 7])
+  assert.equal(snap.hosts[8].nvidiaGpus?.every((g) => g.poolSchedulable === false && g.poolPolicyLabel === '仅监控'), true)
 
-  // MOCK_LINUX_OUT has 2 cards per host: idx 0 (high_load), idx 1 (idle)
+  // MOCK_LINUX_OUT has 2 cards per host for 7 hosts (14) + 7 H100 cards on gpu33 = 21 monitored total
   // Schedulable cards: gpu3:0 (high_load), gpu3:1 (idle), gpu224:0 (high_load); gpu224:1 is Qwen4 excluded!
-  // All 5 monitor-only hosts (gpu52/16/81/11/70) have 0 schedulable cards.
-  assert.equal(snap.poolSummary?.monitoredTotal, 14)
+  // All 6 monitor-only hosts (gpu52/16/81/11/70/33) have 0 schedulable cards.
+  assert.equal(snap.poolSummary?.monitoredTotal, 21)
   assert.equal(snap.poolSummary?.schedulableTotal, 3)
   assert.equal(snap.poolSummary?.schedulableIdle, 1)
-  assert.equal(snap.poolSummary?.monitorOnlyTotal, 11)
+  assert.equal(snap.poolSummary?.monitorOnlyTotal, 18)
   assert.equal(snap.hosts[2].nvidiaGpus?.[1].poolSchedulable, false)
   assert.equal(snap.hosts[2].nvidiaGpus?.[1].poolPolicyLabel, '常驻 Qwen4')
   assert.equal(snap.hosts[6].nvidiaGpus?.[1].poolSchedulable, false)
@@ -358,12 +388,13 @@ test('worker collects 8 hosts by default (local + gpu3 + gpu224 + gpu52 + gpu16 
   }
   const sbPayload = sbCall.params ?? sbCall.input ?? sbCall.args ?? sbCall
   assert.ok(String(sbPayload.text || '').includes('可支配空闲 1/3'), `unexpected text: ${String(sbPayload.text || '')}`)
-  assert.ok(String(sbPayload.text || '').includes('监控8机14卡'))
+  assert.ok(String(sbPayload.text || '').includes('监控9机21卡'))
   assert.ok(String(sbPayload.tooltip || '').length <= 256)
   assert.ok(String(sbPayload.tooltip || '').includes('gpu3:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu224:'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu11(2卡)'))
   assert.ok(String(sbPayload.tooltip || '').includes('gpu70(2卡)'))
+  assert.ok(String(sbPayload.tooltip || '').includes('gpu33(7卡)'))
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
