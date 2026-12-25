@@ -5,7 +5,7 @@ import { assert, test } from 'orca/testing'
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings and 7 remote hosts for v0.6.0', async () => {
+test('orca-plugin.json stays on minimal settings:own capability with exact 5 settings and 7 remote hosts for v0.7.0', async () => {
   const raw = await readFile(resolve(ROOT_DIR, 'orca-plugin.json'), 'utf8')
   const manifest = JSON.parse(raw) as {
     version: string
@@ -13,7 +13,7 @@ test('orca-plugin.json stays on minimal settings:own capability with exact 5 set
     contributes: { settings: Array<{ key: string; default?: unknown }> }
   }
 
-  assert.equal(manifest.version, '0.6.0')
+  assert.equal(manifest.version, '0.7.0')
   assert.deepEqual(manifest.capabilities, [{ kind: 'settings:own' }])
   assert.deepEqual(
     manifest.contributes.settings.map((s) => s.key),
@@ -88,7 +88,7 @@ test('panel implements Plan A Linear declutter architecture and Matte Obsidian d
     'readCachedSnapshot',
     'writeCachedSnapshot',
     'localStorage',
-    'v0.6.0',
+    'v0.7.0',
     'policy-pill',
     'is-monitor-only',
     'is-excluded',
@@ -271,4 +271,229 @@ test('panel runtime renders 8-host 52-GPU pool policy DOM cleanly with zero inli
   assert.ok(!capturedHtml.includes('data-host-id="remote:gpu70"'))
   assert.ok(!capturedHtml.includes('data-host-id="remote:gpu11"'))
   assert.ok(!capturedHtml.includes('data-host-id="local"'))
+})
+
+test('panel runtime renders penetrated Docker launcher users, host user summary, gpu-pool exclusive leases & gate locks with zero inline style=', async () => {
+  const js = await readFile(resolve(ROOT_DIR, 'panel/app.js'), 'utf8')
+  const { runInNewContext } = await import('node:vm')
+
+  const gpu11Cards = Array.from({ length: 8 }, (_, idx) => ({
+    index: idx,
+    name: 'NVIDIA A100-SXM4-80GB',
+    utilPct: 85,
+    memUtilPct: 45,
+    usedMiB: 72356,
+    totalMiB: 81920,
+    memPct: 88.3,
+    tempC: 62,
+    powerW: 260,
+    powerLimitW: 400,
+    powerPct: 65,
+    state: 'saturated',
+    stateLabel: '资源饱和',
+    statusReason: '显存 88%',
+    poolSchedulable: false,
+    poolPolicyLabel: '仅监控',
+    poolPolicyReason: '整机仅监控不调度 · 禁止发起新任务',
+    launcherUsers: ['zhangzhendong'],
+    processes: [
+      {
+        pid: 19482 + idx,
+        user: 'root',
+        name: 'VLLM::EngineCore',
+        command: 'VLLM::EngineCore',
+        usedMiB: 72356,
+        launcherUser: 'zhangzhendong',
+        launcherSource: 'docker_client',
+        containerName: `p05-vllm-Q0_fp8-p3410${idx}`
+      }
+    ],
+    processSummary: `VLLM::EngineCore (zhangzhendong · p05-vllm-Q0_fp8-p3410${idx}, 70.7G)`
+  }))
+
+  const gpu3Cards = [
+    {
+      index: 0,
+      name: 'NVIDIA A100-SXM4-80GB',
+      utilPct: 0,
+      memUtilPct: 0,
+      usedMiB: 767,
+      totalMiB: 81920,
+      memPct: 0.9,
+      tempC: 34,
+      powerW: 55,
+      powerLimitW: 400,
+      powerPct: 13.8,
+      state: 'leased',
+      stateLabel: '独占租约',
+      statusReason: 'gpu-pool 独占（暂无显存）· guohongjie · rsi-ntl-w20-bicluster',
+      poolSchedulable: true,
+      poolPolicyLabel: '可支配',
+      poolPolicyReason: 'GPU 池白名单 · 允许发起新任务',
+      launcherUsers: ['guohongjie'],
+      poolLeases: [
+        {
+          leaseId: 'lease_7db8a7f83c9c3f6e',
+          owner: 'guohongjie',
+          taskName: 'rsi-ntl-w20-bicluster-68g-excl-item697-72ccba0-gpu3-20261225',
+          shortTaskName: 'rsi-ntl-w20-bicluster',
+          exclusive: true,
+          vramProfile: 'heavy',
+          reservedVramMiB: 65536,
+          expiresAt: '2026-12-25 08:40:24.054140'
+        }
+      ],
+      gateLock: { allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' },
+      processes: [],
+      processSummary: '独占租约（暂无显存）· guohongjie · rsi-ntl-w20-bicluster'
+    },
+    {
+      index: 1,
+      name: 'NVIDIA A100-SXM4-80GB',
+      utilPct: 0,
+      memUtilPct: 0,
+      usedMiB: 767,
+      totalMiB: 81920,
+      memPct: 0.9,
+      tempC: 35,
+      powerW: 56,
+      powerLimitW: 400,
+      powerPct: 14,
+      state: 'leased',
+      stateLabel: '独占租约',
+      statusReason: 'gpu-pool 独占（暂无显存）· guohongjie · rsi-ntl-w19-gemma3-27b',
+      poolSchedulable: true,
+      poolPolicyLabel: '可支配',
+      poolPolicyReason: 'GPU 池白名单 · 允许发起新任务',
+      launcherUsers: ['guohongjie'],
+      poolLeases: [
+        {
+          leaseId: 'lease_84359c91d9208b83',
+          owner: 'guohongjie',
+          taskName: 'rsi-ntl-w19-gemma3-27b-68g-excl-item686-72ccba0-gpu3-20261225',
+          shortTaskName: 'rsi-ntl-w19-gemma3-27b',
+          exclusive: true,
+          vramProfile: 'heavy',
+          reservedVramMiB: 65536,
+          expiresAt: '2026-12-25 08:29:39.116191'
+        }
+      ],
+      gateLock: { allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' },
+      processes: [],
+      processSummary: '独占租约（暂无显存）· guohongjie · rsi-ntl-w19-gemma3-27b'
+    }
+  ]
+
+  const mockSnapshot = {
+    collectedAt: 1798180000000,
+    refreshIntervalSec: 15,
+    alerts: [],
+    hosts: [
+      {
+        id: 'remote:gpu3',
+        label: 'gpu3',
+        isLocal: false,
+        platform: 'linux',
+        online: true,
+        hostname: 'ucloud-wlcb-gpu-003',
+        connectedVia: 'gpu3_ali · cache',
+        collectedAt: 1798180000000,
+        durationMs: 180,
+        gpuPool: { canonicalHost: 'gpu3' },
+        nvidiaGpus: gpu3Cards,
+        disks: [],
+        topCpuProcesses: [],
+        topMemProcesses: [],
+        alerts: []
+      },
+      {
+        id: 'remote:gpu11',
+        label: 'gpu11',
+        isLocal: false,
+        platform: 'linux',
+        online: true,
+        hostname: 'ucloud-wlcb-gpu-011',
+        connectedVia: 'gpu3_ali → 172.28.4.11 · cache',
+        collectedAt: 1798180000000,
+        durationMs: 220,
+        nvidiaGpus: gpu11Cards,
+        disks: [],
+        topCpuProcesses: [],
+        topMemProcesses: [],
+        alerts: []
+      }
+    ]
+  }
+
+  let capturedHtml = ''
+  const clickListeners: Array<(ev: unknown) => void> = []
+  const fakeRoot = {
+    firstChild: null,
+    addEventListener(evt: string, fn: (ev: unknown) => void) {
+      if (evt === 'click') clickListeners.push(fn)
+    },
+    insertBefore() {},
+    removeChild() {}
+  }
+  const fakeDocument = {
+    visibilityState: 'visible',
+    getElementById(id: string) {
+      return id === 'app' ? fakeRoot : null
+    },
+    querySelector() {
+      return null
+    },
+    createElement(tag: string) {
+      if (tag === 'template') {
+        return {
+          set innerHTML(v: string) {
+            capturedHtml = v
+          },
+          content: { childNodes: [] }
+        }
+      }
+      return {}
+    },
+    addEventListener() {}
+  }
+  const fakeWindow: Record<string, unknown> = {
+    localStorage: { getItem: () => null, setItem: () => {} },
+    orca: {
+      on() {},
+      plugin: {
+        on() {},
+        async request() {
+          return mockSnapshot
+        }
+      }
+    }
+  }
+  runInNewContext(js, { window: fakeWindow, document: fakeDocument, setTimeout: () => 1, clearTimeout: () => {}, console })
+  await new Promise((r) => setTimeout(r, 15))
+
+  // Collapsed state checks
+  assert.ok(!/\sstyle\s*=/i.test(capturedHtml), 'collapsed HTML must have zero inline style=')
+  assert.ok(capturedHtml.includes('可支配 2 卡占用'), 'leased cards must NOT count as idle')
+  assert.ok(capturedHtml.includes('2 独占'), 'banner must display 2 独占')
+  assert.ok(capturedHtml.includes('seg-leased'), 'leased GPU segments must use seg-leased class')
+  assert.ok(capturedHtml.includes('sq-leased'), 'legend must include sq-leased swatch')
+  assert.ok(capturedHtml.includes('真实启动：zhangzhendong（docker_client） · 容器：p05-vllm-Q0_fp8-p34100 · 容器内进程：root'))
+  assert.ok(capturedHtml.includes('独占租约（暂无显存） · guohongjie · rsi-ntl-w20-bicluster-68g-excl-item697-72ccba0-gpu3-20261225'))
+  assert.ok(capturedHtml.includes('门禁锁：允许 guohongjie (uid 1003) · gpu-pool-auth.slice'))
+
+  // Expand both gpu3 and gpu11
+  for (const hostId of ['remote:gpu3', 'remote:gpu11']) {
+    const fakeTarget = {
+      closest: () => ({ getAttribute: (k: string) => (k === 'data-toggle-host' ? hostId : null) })
+    }
+    for (const fn of clickListeners) fn({ target: fakeTarget })
+  }
+  assert.ok(!/\sstyle\s*=/i.test(capturedHtml), 'expanded HTML must have zero inline style=')
+  assert.ok(capturedHtml.includes('占用用户：'))
+  assert.ok(capturedHtml.includes('zhangzhendong (8卡)'))
+  assert.ok(capturedHtml.includes('guohongjie (2卡)'))
+  assert.ok(capturedHtml.includes('gpu-lease-badge is-exclusive'))
+  assert.ok(capturedHtml.includes('rsi-ntl-w20-bicluster'))
+  assert.ok(capturedHtml.includes('rsi-ntl-w19-gemma3-27b'))
+  assert.ok(capturedHtml.includes('gpu-gate-badge'))
 })

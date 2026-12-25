@@ -58,6 +58,7 @@ export interface AppleGpuMetrics {
 
 export type NvidiaGpuState =
   | 'idle'
+  | 'leased'
   | 'inefficient'
   | 'shareable'
   | 'high_load'
@@ -66,6 +67,7 @@ export type NvidiaGpuState =
 export interface NvidiaGpuStateCounts {
   total: number
   idle: number
+  leased: number
   inefficient: number
   shareable: number
   highLoad: number
@@ -73,12 +75,42 @@ export interface NvidiaGpuStateCounts {
   schedulable: number
 }
 
+export interface GpuPoolLeaseInfo {
+  leaseId: string
+  owner: string
+  taskName: string
+  shortTaskName: string
+  exclusive: boolean
+  vramProfile?: string
+  reservedVramMiB?: number
+  expiresAt?: string
+}
+
+export interface GpuGateLockInfo {
+  allowUid: number
+  allowUser?: string
+  authSlice?: string
+}
+
+export type GpuLauncherSource =
+  | 'host_proc'
+  | 'loginuid'
+  | 'sudo_user'
+  | 'docker_client'
+  | 'docker_rw_mount'
+  | 'docker_env_label'
+  | 'docker_name'
+  | 'container_root'
+
 export interface GpuProcessInfo {
   pid: number
   user: string
   name: string
   command: string
   usedMiB: number
+  launcherUser?: string
+  launcherSource?: GpuLauncherSource | string
+  containerName?: string
 }
 
 export interface NvidiaGpuMetrics {
@@ -102,6 +134,9 @@ export interface NvidiaGpuMetrics {
   poolPolicyLabel?: string
   poolPolicyReason?: string
   processes: GpuProcessInfo[]
+  launcherUsers?: string[]
+  poolLeases?: GpuPoolLeaseInfo[]
+  gateLock?: GpuGateLockInfo
   processSummary: string
 }
 
@@ -111,6 +146,7 @@ export interface HostGpuPoolSummary {
   canonicalHost: GpuPoolCanonicalHost
   schedulableTotal: number
   schedulableIdle: number
+  schedulableLeased: number
   schedulableInefficient: number
   schedulableShareable: number
   schedulableHighLoad: number
@@ -123,6 +159,7 @@ export interface HostGpuPoolSummary {
 export interface GpuPoolSummary {
   schedulableTotal: number
   schedulableIdle: number
+  schedulableLeased: number
   schedulableInefficient: number
   schedulableShareable: number
   schedulableHighLoad: number

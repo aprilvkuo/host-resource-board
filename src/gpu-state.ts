@@ -1,6 +1,8 @@
 import type {
   BoardSnapshot,
+  GpuGateLockInfo,
   GpuPoolCanonicalHost,
+  GpuPoolLeaseInfo,
   GpuPoolSummary,
   HostGpuPoolSummary,
   HostSnapshot,
@@ -11,6 +13,7 @@ import type {
 
 export const GPU_STATE_LABELS: Record<NvidiaGpuState, string> = {
   idle: '完全空闲',
+  leased: '独占租约',
   inefficient: '低效占卡',
   shareable: '活跃计算 · 可尝试共享',
   high_load: '高负载计算',
@@ -28,6 +31,8 @@ export interface NvidiaGpuClassifyInput {
   powerPct?: number
   tempC?: number
   processCount?: number
+  poolLeases?: GpuPoolLeaseInfo[]
+  gateLock?: GpuGateLockInfo
 }
 
 export interface GpuRollingStats {
@@ -102,7 +107,181 @@ export function isInstantLowCompute(
   return utilPct <= 12 && memUtilPct <= 12 && (!hasPowerLimit || powerPct < 35)
 }
 
-export function classifyNvidiaGpu(
+
+export function shortenLeaseTaskName(taskName: string): string {
+  const raw = (taskName || '').trim()
+  if (!raw) return 'task'
+  let s = raw
+  // Strip trailing auto-generated metadata: hash, date, host, git sha, item id, excl/shared, vram tag
+  s = s.replace(/-[0-9a-f]{16,}$/i, '')
+  s = s.replace(/-20\d{6}$/, '')
+  s = s.replace(/-(?:gpu\d+|local)$/i, '')
+  s = s.replace(/-[0-9a-f]{7,12}$/i, '')
+  s = s.replace(/-item\d+$/i, '')
+  s = s.replace(/-(?:excl|exclusive|shared)$/i, '')
+  s = s.replace(/-\d+g(?:ib|b)?$/i, '')
+  s = s.trim() || raw
+  return s.length > 28 ? `${s.slice(0, 27)}…` : s
+}
+
+export function parseUtcTimestampMs(raw: string | undefined | null): number | null {
+  if (!raw || typeof raw !== 'string') return null
+  const s = raw.trim()
+  if (!s) return null
+  // Support both 'YYYY-MM-DD HH:MM:SS[.ffffff]' (UTC) and ISO 'YYYY-MM-DDTHH:MM:SS[.ffffff][Z|+HH:MM]'
+  let iso = s.includes('T') ? s : s.replace(' ', 'T')
+  // Trim sub-millisecond fractional digits (e.g. .054140 -> .054) for universal JS Date parsing
+  iso = iso.replace(/(\.\d{3})\d+/, '$1')
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso)) {
+    iso += 'Z'
+  }
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : null
+}
+
+export function isLeaseActiveAt(expiresAt: string | undefined | null, nowMs: number): boolean {
+  const expMs = parseUtcTimestampMs(expiresAt)
+  if (expMs === null) return false
+  return expMs > nowMs
+}
+
+export function normalizePoolServerName(raw: string | undefined | null): string {
+  const s = (raw || '').trim().toLowerCase()
+  if (!s) return ''
+  const noPrefix = s.startsWith('remote:') ? s.slice(7).trim() : s
+  const atIdx = noPrefix.lastIndexOf('@')
+  const host = atIdx >= 0 ? noPrefix.slice(atIdx + 1).trim() : noPrefix
+  if (host === 'local' || host === 'gpu3' || host === 'gpu3_ali' || host === 'ucloud-wlcb-gpu-003') return 'gpu3'
+  if (host === 'gpu224' || host === '172.27.128.224' || host === 'm7-model-gpu16') return 'gpu224'
+  if (host === 'gpu52' || host === '172.28.4.52' || host === 'ucloud-wlcb-gpu-052') return 'gpu52'
+  if (host === 'gpu16' || host === '172.28.4.16' || host === 'ucloud-wlcb-gpu-016') return 'gpu16'
+  if (host === 'gpu81' || host === '172.28.4.81' || host === 'ucloud-wlcb-gpu-081') return 'gpu81'
+  if (host === 'gpu11' || host === '172.28.4.11' || host === 'ucloud-wlcb-gpu-011') return 'gpu11'
+  if (host === 'gpu70' || host === '172.28.4.70' || host === 'ucloud-wlcb-gpu-070') return 'gpu70'
+  return host
+}
+
+function applyPoolLeasesToClassification(
+  hw: NvidiaGpuClassification,
+  params: {
+    utilPct: number
+    usedMiB: number
+    totalMiB: number
+    memPct: number
+    processCount: number
+    poolLeases?: GpuPoolLeaseInfo[]
+  }
+): NvidiaGpuClassification {
+  const leases = params.poolLeases
+  if (!leases || leases.length === 0) return hw
+
+  const exclusiveLeases = leases
+    .filter((l) => l.exclusive === true)
+    .sort((a, b) => (b.reservedVramMiB || 0) - (a.reservedVramMiB || 0))
+
+  const effectivelyZeroWorkload =
+    hw.state === 'idle' || (params.processCount === 0 && params.memPct < 2 && params.utilPct < 5)
+
+  if (exclusiveLeases.length > 0) {
+    const primary = exclusiveLeases[0]
+    const owner = primary.owner || 'unknown'
+    const shortTask = primary.shortTaskName || shortenLeaseTaskName(primary.taskName)
+
+    if (effectivelyZeroWorkload) {
+      return {
+        state: 'leased',
+        label: GPU_STATE_LABELS.leased,
+        reason: `gpu-pool 独占（暂无显存）· ${owner} · ${shortTask}`
+      }
+    }
+    if (hw.state === 'shareable') {
+      return {
+        state: 'leased',
+        label: GPU_STATE_LABELS.leased,
+        reason: `gpu-pool 独占（禁共享）· ${owner} · ${shortTask} · ${hw.reason}`
+      }
+    }
+    return {
+      ...hw,
+      reason: `${hw.reason} · gpu-pool 独占(${owner} · ${shortTask})`
+    }
+  }
+
+  const sharedLeases = leases
+    .filter((l) => !l.exclusive && (l.reservedVramMiB || 0) > 0)
+    .sort((a, b) => (b.reservedVramMiB || 0) - (a.reservedVramMiB || 0))
+
+  if (sharedLeases.length > 0) {
+    const primary = sharedLeases[0]
+    const owner = primary.owner || 'unknown'
+    const shortTask = primary.shortTaskName || shortenLeaseTaskName(primary.taskName)
+    const totalReservedMiB = sharedLeases.reduce((s, l) => s + (l.reservedVramMiB || 0), 0)
+    const resStr = fmtMiBCompact(totalReservedMiB)
+    const effectiveUsedMiB = Math.min(params.totalMiB, params.usedMiB + totalReservedMiB)
+    const effectiveMemPct = round1((effectiveUsedMiB / params.totalMiB) * 100)
+    const freeAfterReservePct = Math.max(0, Math.round(100 - effectiveMemPct))
+
+    if (effectivelyZeroWorkload) {
+      if (effectiveMemPct >= 75) {
+        return {
+          state: 'high_load',
+          label: GPU_STATE_LABELS.high_load,
+          reason: `共享预留余量不足 · 预留 ${resStr} · ${owner} · ${shortTask}`
+        }
+      }
+      return {
+        state: 'shareable',
+        label: GPU_STATE_LABELS.shareable,
+        reason: `共享预留 · 预留 ${resStr} · 显存余 ${freeAfterReservePct}% · ${owner} · ${shortTask}`
+      }
+    }
+    if (hw.state === 'shareable' && effectiveMemPct >= 75) {
+      return {
+        state: 'high_load',
+        label: GPU_STATE_LABELS.high_load,
+        reason: `共享预留余量不足 · 预留 ${resStr} · ${owner} · ${shortTask}`
+      }
+    }
+    return {
+      ...hw,
+      reason: `${hw.reason} · 共享预留 ${resStr}(${owner})`
+    }
+  }
+
+  return hw
+}
+
+function applyGateLockFallback(
+  hw: NvidiaGpuClassification,
+  params: {
+    utilPct: number
+    memPct: number
+    processCount: number
+    gateLock?: GpuGateLockInfo
+  }
+): NvidiaGpuClassification {
+  if (!params.gateLock) return hw
+  const who = params.gateLock.allowUser || `uid ${params.gateLock.allowUid}`
+  const effectivelyZeroWorkload =
+    hw.state === 'idle' || (params.processCount === 0 && params.memPct < 2 && params.utilPct < 5)
+  if (effectivelyZeroWorkload) {
+    return {
+      state: 'leased',
+      label: GPU_STATE_LABELS.leased,
+      reason: `gpu-gate 硬件门禁锁定（暂无显存）· ${who}`
+    }
+  }
+  if (hw.state === 'shareable') {
+    return {
+      state: 'leased',
+      label: GPU_STATE_LABELS.leased,
+      reason: `gpu-gate 硬件门禁锁定（禁共享）· ${who} · ${hw.reason}`
+    }
+  }
+  return hw
+}
+
+function classifyNvidiaGpuHardware(
   input: NvidiaGpuClassifyInput,
   rolling?: GpuRollingStats
 ): NvidiaGpuClassification {
@@ -238,8 +417,41 @@ export function classifyNvidiaGpu(
   }
 }
 
+export function classifyNvidiaGpu(
+  input: NvidiaGpuClassifyInput,
+  rolling?: GpuRollingStats
+): NvidiaGpuClassification {
+  const hw = classifyNvidiaGpuHardware(input, rolling)
+  const hasLeases = Boolean(input.poolLeases && input.poolLeases.length > 0)
+  if (!hasLeases && !input.gateLock) return hw
+  const utilPct = Number.isFinite(input.utilPct) ? Math.max(0, input.utilPct) : 0
+  const usedMiB = Number.isFinite(input.usedMiB) ? Math.max(0, input.usedMiB) : 0
+  const totalMiB = Number.isFinite(input.totalMiB) && input.totalMiB > 0 ? input.totalMiB : 1
+  const memPct =
+    input.memPct !== undefined && Number.isFinite(input.memPct)
+      ? Math.max(0, input.memPct)
+      : round1((usedMiB / totalMiB) * 100)
+  if (hasLeases) {
+    return applyPoolLeasesToClassification(hw, {
+      utilPct,
+      usedMiB,
+      totalMiB,
+      memPct,
+      processCount: input.processCount ?? 0,
+      poolLeases: input.poolLeases
+    })
+  }
+  return applyGateLockFallback(hw, {
+    utilPct,
+    memPct,
+    processCount: input.processCount ?? 0,
+    gateLock: input.gateLock
+  })
+}
+
 export function countNvidiaGpuStates(gpus: NvidiaGpuMetrics[]): NvidiaGpuStateCounts {
   let idle = 0
+  let leased = 0
   let inefficient = 0
   let shareable = 0
   let highLoad = 0
@@ -249,6 +461,9 @@ export function countNvidiaGpuStates(gpus: NvidiaGpuMetrics[]): NvidiaGpuStateCo
     switch (g.state) {
       case 'idle':
         idle++
+        break
+      case 'leased':
+        leased++
         break
       case 'inefficient':
         inefficient++
@@ -268,6 +483,7 @@ export function countNvidiaGpuStates(gpus: NvidiaGpuMetrics[]): NvidiaGpuStateCo
   return {
     total: gpus.length,
     idle,
+    leased,
     inefficient,
     shareable,
     highLoad,
@@ -280,6 +496,7 @@ export function formatGpuDistribution(counts: NvidiaGpuStateCounts): string {
   const parts: string[] = []
   if (counts.idle > 0) parts.push(`${counts.idle}空闲`)
   if (counts.shareable > 0) parts.push(`${counts.shareable}可共享`)
+  if (counts.leased > 0) parts.push(`${counts.leased}独占`)
   if (counts.inefficient > 0) parts.push(`${counts.inefficient}低效`)
   if (counts.highLoad > 0) parts.push(`${counts.highLoad}高负载`)
   if (counts.saturated > 0) parts.push(`${counts.saturated}饱和`)
@@ -485,6 +702,7 @@ export function summarizeHostGpuPool(host: HostSnapshot): HostGpuPoolSummary | u
   const canonicalHost = resolveGpuPoolHostKey(host)
   let schedulableTotal = 0
   let schedulableIdle = 0
+  let schedulableLeased = 0
   let schedulableInefficient = 0
   let schedulableShareable = 0
   let schedulableHighLoad = 0
@@ -496,6 +714,9 @@ export function summarizeHostGpuPool(host: HostSnapshot): HostGpuPoolSummary | u
     switch (g.state) {
       case 'idle':
         schedulableIdle++
+        break
+      case 'leased':
+        schedulableLeased++
         break
       case 'inefficient':
         schedulableInefficient++
@@ -516,6 +737,7 @@ export function summarizeHostGpuPool(host: HostSnapshot): HostGpuPoolSummary | u
     canonicalHost,
     schedulableTotal,
     schedulableIdle,
+    schedulableLeased,
     schedulableInefficient,
     schedulableShareable,
     schedulableHighLoad,
@@ -543,6 +765,7 @@ export function applyGpuPoolPolicyToHost(host: HostSnapshot): void {
 export function summarizeGpuPool(hosts: HostSnapshot[]): GpuPoolSummary {
   let schedulableTotal = 0
   let schedulableIdle = 0
+  let schedulableLeased = 0
   let schedulableInefficient = 0
   let schedulableShareable = 0
   let schedulableHighLoad = 0
@@ -572,6 +795,7 @@ export function summarizeGpuPool(hosts: HostSnapshot[]): GpuPoolSummary {
     if (hp.canonicalHost) seenCanonical.add(hp.canonicalHost)
     schedulableTotal += hp.schedulableTotal
     schedulableIdle += hp.schedulableIdle
+    schedulableLeased += hp.schedulableLeased
     schedulableInefficient += hp.schedulableInefficient
     schedulableShareable += hp.schedulableShareable
     schedulableHighLoad += hp.schedulableHighLoad
@@ -582,6 +806,7 @@ export function summarizeGpuPool(hosts: HostSnapshot[]): GpuPoolSummary {
   return {
     schedulableTotal,
     schedulableIdle,
+    schedulableLeased,
     schedulableInefficient,
     schedulableShareable,
     schedulableHighLoad,
@@ -690,7 +915,9 @@ export class GpuHistoryTracker {
           powerLimitW: gpu.powerLimitW,
           powerPct,
           tempC: gpu.tempC,
-          processCount: gpu.processes.length
+          processCount: gpu.processes.length,
+          poolLeases: gpu.poolLeases,
+          gateLock: gpu.gateLock
         },
         {
           sampleCount,

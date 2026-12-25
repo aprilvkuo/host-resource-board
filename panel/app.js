@@ -135,6 +135,7 @@
   function gpuSegClass(stateName) {
     if (stateName === 'saturated') return 'seg-saturated'
     if (stateName === 'high_load') return 'seg-high-load'
+    if (stateName === 'leased') return 'seg-leased'
     if (stateName === 'shareable') return 'seg-shareable'
     if (stateName === 'inefficient') return 'seg-inefficient'
     return 'seg-idle'
@@ -143,6 +144,7 @@
   function gpuSqClass(stateName) {
     if (stateName === 'saturated') return 'sq-saturated'
     if (stateName === 'high_load') return 'sq-high-load'
+    if (stateName === 'leased') return 'sq-leased'
     if (stateName === 'shareable') return 'sq-shareable'
     if (stateName === 'inefficient') return 'sq-inefficient'
     return 'sq-idle'
@@ -152,6 +154,7 @@
     const counts = {
       total: gpus.length,
       idle: 0,
+      leased: 0,
       inefficient: 0,
       shareable: 0,
       highLoad: 0,
@@ -160,6 +163,7 @@
     }
     for (const g of gpus) {
       if (g.state === 'idle') counts.idle++
+      else if (g.state === 'leased') counts.leased++
       else if (g.state === 'inefficient') counts.inefficient++
       else if (g.state === 'shareable') counts.shareable++
       else if (g.state === 'high_load') counts.highLoad++
@@ -184,6 +188,7 @@
     const gpus = (host && host.online && Array.isArray(host.nvidiaGpus)) ? host.nvidiaGpus : []
     let schedulableTotal = 0
     let schedulableIdle = 0
+    let schedulableLeased = 0
     let schedulableInefficient = 0
     let schedulableShareable = 0
     let schedulableHighLoad = 0
@@ -193,6 +198,7 @@
       if (!isGpuPoolSchedulable(g)) continue
       schedulableTotal++
       if (g.state === 'idle') schedulableIdle++
+      else if (g.state === 'leased') schedulableLeased++
       else if (g.state === 'inefficient') schedulableInefficient++
       else if (g.state === 'shareable') schedulableShareable++
       else if (g.state === 'high_load') schedulableHighLoad++
@@ -203,6 +209,7 @@
       monitoredTotal: gpus.length,
       schedulableTotal,
       schedulableIdle,
+      schedulableLeased,
       schedulableInefficient,
       schedulableShareable,
       schedulableHighLoad,
@@ -223,6 +230,7 @@
   function summarizeClusterPool(hosts) {
     let schedulableTotal = 0
     let schedulableIdle = 0
+    let schedulableLeased = 0
     let schedulableInefficient = 0
     let schedulableShareable = 0
     let schedulableHighLoad = 0
@@ -249,6 +257,7 @@
       if (canonical) seenCanonical.add(canonical)
       schedulableTotal += hp.schedulableTotal
       schedulableIdle += hp.schedulableIdle
+      schedulableLeased += hp.schedulableLeased
       schedulableInefficient += hp.schedulableInefficient
       schedulableShareable += hp.schedulableShareable
       schedulableHighLoad += hp.schedulableHighLoad
@@ -259,6 +268,7 @@
     return {
       schedulableTotal,
       schedulableIdle,
+      schedulableLeased,
       schedulableInefficient,
       schedulableShareable,
       schedulableHighLoad,
@@ -278,6 +288,7 @@
     const parts = []
     if (counts.idle > 0) parts.push(`${counts.idle} 空闲`)
     if (counts.shareable > 0) parts.push(`${counts.shareable} 可共享`)
+    if (counts.leased > 0) parts.push(`${counts.leased} 独占`)
     if (counts.inefficient > 0) parts.push(`${counts.inefficient} 低效占卡`)
     if (counts.highLoad > 0) parts.push(`${counts.highLoad} 高载`)
     if (counts.saturated > 0) parts.push(`${counts.saturated} 饱和`)
@@ -511,7 +522,7 @@
         </div>
         <div class="filter-row">
           <span class="filter-meta mono">更新 ${escapeHtml(fmtTime(snap.collectedAt))} · 周期 ${snap.refreshIntervalSec || 15}s</span>
-          <span class="filter-meta mono">v0.6.0</span>
+          <span class="filter-meta mono">v0.7.0</span>
         </div>
       </div>
     `
@@ -532,9 +543,11 @@
               ? 'sq-idle'
               : pool.schedulableShareable > 0
                 ? 'sq-shareable'
-                : pool.schedulableInefficient > 0
-                  ? 'sq-inefficient'
-                  : 'sq-high-load'
+                : pool.schedulableLeased > 0
+                  ? 'sq-leased'
+                  : pool.schedulableInefficient > 0
+                    ? 'sq-inefficient'
+                    : 'sq-high-load'
 
       let headline = ''
       if (pool.schedulableTotal === 0) {
@@ -551,6 +564,9 @@
       const rightParts = []
       if (pool.schedulableIdle > 0 && pool.schedulableShareable > 0) {
         rightParts.push(`+${pool.schedulableShareable} 可共享`)
+      }
+      if (pool.schedulableLeased > 0) {
+        rightParts.push(`${pool.schedulableLeased} 独占`)
       }
       if (pool.schedulableInefficient > 0) {
         rightParts.push(`${pool.schedulableInefficient} 低效`)
@@ -570,7 +586,7 @@
           : `监控 ${pool.monitoredHosts} 机 ${pool.monitoredTotal} 卡`
 
       const bannerTip =
-        `可支配白名单：${pool.schedulableIdle} 空闲 · ${pool.schedulableShareable} 可共享 · ${pool.schedulableInefficient} 低效 · ${pool.schedulableHighLoad} 高载 · ${pool.schedulableSaturated} 饱和（共 ${pool.schedulableTotal} 卡）` +
+        `可支配白名单：${pool.schedulableIdle} 空闲 · ${pool.schedulableShareable} 可共享 · ${pool.schedulableLeased} 独占 · ${pool.schedulableInefficient} 低效 · ${pool.schedulableHighLoad} 高载 · ${pool.schedulableSaturated} 饱和（共 ${pool.schedulableTotal} 卡）` +
         `\n全集群监控：${pool.monitoredHosts} 机 ${pool.monitoredTotal} 卡（其余 ${pool.monitorOnlyTotal} 卡仅监控不调度）`
 
       return `
@@ -623,6 +639,8 @@
           primary = `<span class="t-idle">${hp.schedulableIdle} 空闲</span>`
         } else if (hp.schedulableShareable > 0) {
           primary = `<span class="t-shareable">${hp.schedulableShareable} 可共享</span>`
+        } else if (hp.schedulableLeased > 0) {
+          primary = `<span class="t-leased">${hp.schedulableLeased} 独占</span>`
         } else if (hp.schedulableInefficient > 0) {
           primary = `<span class="t-inefficient">${hp.schedulableInefficient} 低效</span>`
         } else {
@@ -643,6 +661,79 @@
     return `<span>${escapeHtml(cpuStr)}</span><span class="sep-dot">·</span><span>${escapeHtml(memStr)}</span>`
   }
 
+  function getProcessLauncherUser(p) {
+    if (!p || typeof p !== 'object') return ''
+    const lu = typeof p.launcherUser === 'string' ? p.launcherUser.trim() : ''
+    if (lu && lu !== 'unknown') return lu
+    const u = typeof p.user === 'string' ? p.user.trim() : ''
+    return u && u !== 'unknown' ? u : ''
+  }
+
+  function getGpuLauncherUsers(g) {
+    if (g && Array.isArray(g.launcherUsers) && g.launcherUsers.length > 0) {
+      return g.launcherUsers.filter((u) => typeof u === 'string' && u.trim() && u !== 'unknown')
+    }
+    if (!g || !Array.isArray(g.processes) || g.processes.length === 0) return []
+    const seen = new Set()
+    const users = []
+    for (const p of g.processes) {
+      const u = getProcessLauncherUser(p)
+      if (u && !seen.has(u)) {
+        seen.add(u)
+        users.push(u)
+      }
+    }
+    return users
+  }
+
+  function summarizeHostLauncherUsers(gpus) {
+    if (!Array.isArray(gpus) || gpus.length === 0) return { text: '', fullText: '' }
+    const stats = Object.create(null)
+    for (const g of gpus) {
+      const users = getGpuLauncherUsers(g)
+      if (users.length === 0) continue
+      const gpuSeen = new Set()
+      for (const u of users) {
+        if (gpuSeen.has(u)) continue
+        gpuSeen.add(u)
+        if (!stats[u]) stats[u] = { user: u, cards: 0, vramMiB: 0 }
+        stats[u].cards += 1
+        stats[u].vramMiB += Number(g.usedMiB) || 0
+      }
+    }
+    const list = Object.values(stats).sort((a, b) => {
+      if (b.cards !== a.cards) return b.cards - a.cards
+      if (b.vramMiB !== a.vramMiB) return b.vramMiB - a.vramMiB
+      return a.user.localeCompare(b.user)
+    })
+    if (list.length === 0) return { text: '', fullText: '' }
+    const fmt = (item) => `${item.user} (${item.cards}卡)`
+    const fullText = list.map(fmt).join(' · ')
+    if (list.length <= 3) return { text: fullText, fullText }
+    return {
+      text: `${list.slice(0, 3).map(fmt).join(' · ')} +${list.length - 3}人`,
+      fullText
+    }
+  }
+
+  function formatProcessProvenance(p) {
+    const launcher = getProcessLauncherUser(p)
+    const rawUser = p && typeof p.user === 'string' ? p.user.trim() : ''
+    const source = p && typeof p.launcherSource === 'string' ? p.launcherSource.trim() : ''
+    const container = p && typeof p.containerName === 'string' ? p.containerName.trim() : ''
+    if (!launcher) return ''
+    if (container) {
+      const srcPart = source ? `（${source}）` : ''
+      const innerPart = rawUser && rawUser !== launcher ? ` · 容器内进程：${rawUser}` : ''
+      return `真实启动：${launcher}${srcPart} · 容器：${container}${innerPart}`
+    }
+    if (rawUser && rawUser !== launcher) {
+      const srcPart = source ? `（${source}）` : ''
+      return `真实启动：${launcher}${srcPart} · 进程用户：${rawUser}`
+    }
+    return `启动: ${launcher}${source && source !== 'host_proc' ? `（${source}）` : ''}`
+  }
+
   function buildGpuTooltip(g) {
     const memUtilPct = Number.isFinite(g.memUtilPct) ? Math.round(g.memUtilPct) : 0
     const pwrPct =
@@ -658,14 +749,46 @@
         ? `策略：${g.poolPolicyReason}`
         : isGpuPoolSchedulable(g)
           ? '策略：GPU 池白名单 · 允许发起新任务'
-          : '策略：仅监控不调度',
+          : '策略：仅监控不调度'
+    ]
+    if (g.poolLeases && g.poolLeases.length > 0) {
+      for (const l of g.poolLeases.slice(0, 3)) {
+        const noVram = !g.processes || g.processes.length === 0
+        const modeText = l.exclusive
+          ? noVram
+            ? '独占租约（暂无显存）'
+            : '独占租约'
+          : l.reservedVramMiB
+            ? `共享预留 ${(l.reservedVramMiB / 1024).toFixed(0)}G`
+            : '共享租约'
+        lines.push(`${modeText} · ${l.owner} · ${l.taskName} (${l.leaseId})`)
+      }
+    }
+    if (g.gateLock && typeof g.gateLock.allowUid === 'number') {
+      const who = g.gateLock.allowUser
+        ? `${g.gateLock.allowUser} (uid ${g.gateLock.allowUid})`
+        : `uid ${g.gateLock.allowUid}`
+      const slicePart = g.gateLock.authSlice ? ` · ${g.gateLock.authSlice}` : ''
+      lines.push(`门禁锁：允许 ${who}${slicePart}`)
+    }
+    if (g.processes && g.processes.length > 0) {
+      const primaryProv = formatProcessProvenance(g.processes[0])
+      if (primaryProv) lines.push(primaryProv)
+    } else {
+      const users = getGpuLauncherUsers(g)
+      if (users.length > 0) lines.push(`启动: ${users.join(', ')}`)
+    }
+    lines.push(
       `算力 ${Math.round(g.utilPct)}% · 访存 ${memUtilPct}% · 显存 ${fmtVramPair(g.usedMiB, g.totalMiB)} (${Math.round(g.memPct)}%)`,
       `功耗 ${Math.round(g.powerW)}/${Math.round(g.powerLimitW)}W (${pwrPct}%) · 温度 ${Math.round(g.tempC)}°C`
-    ]
+    )
     if (g.statusReason) lines.push(g.statusReason)
     if (g.processes && g.processes.length > 0) {
       for (const p of g.processes.slice(0, 4)) {
-        lines.push(`• [${p.user}] PID ${p.pid} ${p.name} (${(p.usedMiB / 1024).toFixed(1)}G)`)
+        const launcher = getProcessLauncherUser(p) || p.user || 'unknown'
+        const cTag = p.containerName ? `/${p.containerName}` : ''
+        const innerTag = p.user && p.user !== launcher ? ` ← ${p.user}` : ''
+        lines.push(`• [${launcher}${cTag}${innerTag}] PID ${p.pid} ${p.name} (${(p.usedMiB / 1024).toFixed(1)}G)`)
       }
     } else {
       lines.push('• 无计算进程')
@@ -727,18 +850,50 @@
     `
   }
 
-  function shortGpuProcess(g) {
+  function renderGpuProcCell(g) {
+    const leases = Array.isArray(g.poolLeases) ? g.poolLeases : []
+    const exclLease = leases.find((l) => l && l.exclusive)
+    const sharedLease = !exclLease ? leases.find((l) => l && !l.exclusive) : null
+    const gateHtml =
+      g.gateLock && typeof g.gateLock.allowUid === 'number'
+        ? `<span class="gpu-gate-badge" title="门禁锁：允许 ${escapeHtml(g.gateLock.allowUser || `uid ${g.gateLock.allowUid}`)}">🔒</span>`
+        : ''
+    const leaseBadgeHtml = exclLease
+      ? `<span class="gpu-lease-badge is-exclusive">独占</span>`
+      : sharedLease
+        ? `<span class="gpu-lease-badge is-shared">预留</span>`
+        : ''
+
     if (g.processes && g.processes.length > 0) {
       const top = g.processes[0]
       const extra = g.processes.length > 1 ? ` +${g.processes.length - 1}` : ''
-      const userPrefix = top.user && top.user !== 'unknown' ? `${top.user}:` : ''
-      return `${userPrefix}${top.name}${extra}`
+      const user = getProcessLauncherUser(top)
+      if (user) {
+        const rootCls = top.launcherSource === 'container_root' ? ' is-root' : ''
+        return `${leaseBadgeHtml}${gateHtml}<span class="gpu-user-name mono${rootCls}">${escapeHtml(user)}</span><span class="gpu-proc-sep">·</span><span class="gpu-proc-cmd">${escapeHtml(top.name + extra)}</span>`
+      }
+      return `${leaseBadgeHtml}${gateHtml}${escapeHtml(`${top.name}${extra}`)}`
+    }
+
+    if (exclLease) {
+      const taskLabel = exclLease.shortTaskName || exclLease.taskName || exclLease.leaseId
+      return `${leaseBadgeHtml}${gateHtml}<span class="gpu-user-name mono">${escapeHtml(exclLease.owner)}</span><span class="gpu-proc-sep">·</span><span class="gpu-proc-cmd">${escapeHtml(taskLabel)}</span>`
+    }
+
+    if (sharedLease) {
+      const taskLabel = sharedLease.shortTaskName || sharedLease.taskName || sharedLease.leaseId
+      return `${leaseBadgeHtml}${gateHtml}<span class="gpu-user-name mono">${escapeHtml(sharedLease.owner)}</span><span class="gpu-proc-sep">·</span><span class="gpu-proc-cmd">${escapeHtml(taskLabel)}</span>`
+    }
+
+    const users = getGpuLauncherUsers(g)
+    if (users.length > 0) {
+      return `${gateHtml}<span class="gpu-user-name mono">${escapeHtml(users.join(', '))}</span>`
     }
     if (g.processSummary && g.processSummary !== '空闲' && g.processSummary !== '—') {
-      return g.processSummary
+      return `${gateHtml}${escapeHtml(g.processSummary)}`
     }
-    if (g.state === 'idle') return '空闲'
-    return g.statusReason || g.stateLabel || '占用'
+    if (g.state === 'idle') return `${gateHtml}空闲`
+    return `${gateHtml}${escapeHtml(g.statusReason || g.stateLabel || '占用')}`
   }
 
   function renderDisksBlock(host) {
@@ -812,9 +967,20 @@
     const cpuFillCls = cpu && cpu.usagePct >= 90 ? 'fill-danger' : cpu && cpu.usagePct >= 75 ? 'fill-warn' : 'fill-primary'
     const memFillCls = mem && mem.usedPct >= 90 ? 'fill-danger' : mem && mem.usedPct >= 80 ? 'fill-warn' : 'fill-primary'
 
+    const hostUsers = summarizeHostLauncherUsers(gpus)
+    const hostUsersBarHtml = hostUsers.text
+      ? `
+          <div class="host-users-bar" data-morph-key="users:${escapeHtml(host.id)}" title="占用用户：${escapeHtml(hostUsers.fullText)}">
+            <span class="host-users-label">占用用户：</span>
+            <span class="host-users-val mono">${escapeHtml(hostUsers.text)}</span>
+          </div>
+        `
+      : ''
+
     const gpuTableHtml =
       gpus.length > 0
         ? `
+          ${hostUsersBarHtml}
           <table class="gpu-table" data-morph-key="gputbl:${escapeHtml(host.id)}">
             <thead>
               <tr>
@@ -824,14 +990,14 @@
                 <th class="col-vram">显存</th>
                 <th class="col-pwr">功耗</th>
                 <th class="col-tmp">温度</th>
-                <th class="col-proc">进程摘要</th>
+                <th class="col-proc">用户 / 进程</th>
               </tr>
             </thead>
             <tbody>
               ${gpus
                 .map((g) => {
                   const tempCls = g.tempC >= 82 ? 't-danger' : g.tempC >= 74 ? 't-warn' : ''
-                  const procText = shortGpuProcess(g)
+                  const procHtml = renderGpuProcCell(g)
                   const procCls = g.state === 'idle' && (!g.processes || g.processes.length === 0) ? 'gpu-proc-idle' : 'gpu-proc-text'
                   const schedulable = isGpuPoolSchedulable(g)
                   const policyLabel = getGpuPolicyLabel(g)
@@ -850,7 +1016,7 @@
                       <td class="col-vram mono">${escapeHtml(fmtVramPair(g.usedMiB, g.totalMiB))}</td>
                       <td class="col-pwr mono">${Math.round(g.powerW)}W</td>
                       <td class="col-tmp mono ${tempCls}">${Math.round(g.tempC)}°</td>
-                      <td class="col-proc ${procCls}">${escapeHtml(procText)}</td>
+                      <td class="col-proc ${procCls}">${procHtml}</td>
                     </tr>
                   `
                 })
@@ -1031,6 +1197,7 @@
       <footer class="legend-bar" data-morph-key="legend-bar">
         <div class="legend-items">
           <span class="legend-item"><span class="micro-sq sq-idle"></span>空闲</span>
+          <span class="legend-item"><span class="micro-sq sq-leased"></span>独占</span>
           <span class="legend-item"><span class="micro-sq sq-inefficient"></span>低效</span>
           <span class="legend-item"><span class="micro-sq sq-shareable"></span>共享</span>
           <span class="legend-item"><span class="micro-sq sq-high-load"></span>高载</span>

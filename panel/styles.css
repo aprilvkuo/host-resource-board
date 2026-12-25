@@ -28,6 +28,11 @@
   --hrb-idle: rgba(22, 163, 74, 0.86);
   --hrb-idle-fg: #15803d;
 
+  --hrb-leased: rgba(139, 92, 246, 0.84);
+  --hrb-leased-fg: #6d28d9;
+  --hrb-leased-bg: rgba(139, 92, 246, 0.11);
+  --hrb-leased-bd: rgba(139, 92, 246, 0.28);
+
   --hrb-inefficient: rgba(20, 184, 166, 0.84);
   --hrb-inefficient-fg: #0f766e;
 
@@ -82,6 +87,11 @@ html.dark {
   /* 5-tier GPU matte semantic palette (Matte Obsidian Dark) */
   --hrb-idle: rgba(34, 197, 94, 0.82);
   --hrb-idle-fg: #4ade80;
+
+  --hrb-leased: rgba(167, 139, 250, 0.78);
+  --hrb-leased-fg: #a78bfa;
+  --hrb-leased-bg: rgba(167, 139, 250, 0.13);
+  --hrb-leased-bd: rgba(167, 139, 250, 0.28);
 
   --hrb-inefficient: rgba(45, 212, 191, 0.78);
   --hrb-inefficient-fg: #2dd4bf;
@@ -405,6 +415,7 @@ html, body {
 }
 
 .sq-idle { background: var(--hrb-idle); }
+.sq-leased { background: var(--hrb-leased); }
 .sq-inefficient { background: var(--hrb-inefficient); }
 .sq-shareable { background: var(--hrb-shareable); }
 .sq-high-load { background: var(--hrb-high-load); }
@@ -580,6 +591,7 @@ html, body {
 }
 
 .t-idle { color: var(--hrb-idle-fg); font-weight: 500; }
+.t-leased { color: var(--hrb-leased-fg); font-weight: 500; }
 .t-inefficient { color: var(--hrb-inefficient-fg); font-weight: 500; }
 .t-shareable { color: var(--hrb-shareable-fg); font-weight: 500; }
 .t-warn { color: var(--hrb-high-load-fg); font-weight: 500; }
@@ -607,6 +619,7 @@ html, body {
 }
 
 .seg-idle { background: var(--hrb-idle); }
+.seg-leased { background: var(--hrb-leased); }
 .seg-inefficient { background: var(--hrb-inefficient); }
 .seg-shareable { background: var(--hrb-shareable); }
 .seg-high-load { background: var(--hrb-high-load); }
@@ -707,6 +720,33 @@ html, body {
 .metric-foot {
   font-size: 10px;
   color: var(--hrb-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Compact Host GPU Launcher Users Summary Row */
+.host-users-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hrb-divider);
+  background: var(--hrb-surface-2);
+  font-size: 10.5px;
+  min-width: 0;
+}
+
+.host-users-label {
+  color: var(--hrb-text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.host-users-val {
+  color: var(--hrb-text-1);
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -829,6 +869,62 @@ html, body {
 .gpu-proc-idle {
   color: var(--hrb-text-3);
 }
+
+.gpu-user-name {
+  color: var(--hrb-text-1);
+  font-weight: 500;
+}
+
+.gpu-user-name.is-root {
+  color: var(--hrb-text-3);
+  font-weight: 400;
+}
+
+.gpu-row-monitor .gpu-user-name:not(.is-root) {
+  color: var(--hrb-text-2);
+}
+
+.gpu-proc-sep {
+  color: var(--hrb-text-3);
+  margin: 0 3px;
+}
+
+.gpu-proc-cmd {
+  color: var(--hrb-text-3);
+}
+
+.gpu-lease-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 14px;
+  padding: 0 3.5px;
+  margin-right: 3px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  vertical-align: middle;
+}
+
+.gpu-lease-badge.is-exclusive {
+  background: var(--hrb-leased-bg);
+  border-color: var(--hrb-leased-bd);
+  color: var(--hrb-leased-fg);
+}
+
+.gpu-lease-badge.is-shared {
+  background: var(--hrb-btn-bg);
+  border-color: var(--hrb-border);
+  color: var(--hrb-shareable-fg);
+}
+
+.gpu-gate-badge {
+  font-size: 9px;
+  margin-right: 2px;
+  opacity: 0.78;
+}
+
 
 /* Local Disk Mounts & Sub-Sections */
 .sub-block {
@@ -989,7 +1085,7 @@ html, body {
 .legend-items {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   overflow: hidden;
 }

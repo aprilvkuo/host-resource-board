@@ -16,6 +16,14 @@ import {
   resolveGpuPoolHostKey,
   resolveGpuPoolPolicy,
   summarizeGpuPool,
+  computeGpuLauncherUsers,
+  extractContainerIdFromCgroup,
+  extractUserFromHostPath,
+  isLeaseActiveAt,
+  normalizePoolServerName,
+  parseUtcTimestampMs,
+  resolveGpuPidLauncher,
+  shortenLeaseTaskName,
   isValidSshTarget,
   parseLinuxProbeOutput,
   parseMacProbeOutput,
@@ -1882,4 +1890,637 @@ ${gpuLines}
     true
   )
   assert.ok(sbOutage.text.includes('可支配节点离线'), `expected 可支配节点离线, got: ${sbOutage.text}`)
+})
+
+test('v0.7.0 GPU real launcher resolution covers P1 docker_client, P2 RW=true mounts, :ro anti-misattribution, P3 env/label/user/name, and host_proc/loginuid/sudo_user', () => {
+  const hostUsersByUid = new Map<number, string>([
+    [1002, 'test'],
+    [1003, 'guohongjie'],
+    [1007, 'liuyutong'],
+    [1008, 'zhangzhendong'],
+    [1013, 'work'],
+    [2001, 'i-liukejun'],
+    [2003, 'liyuhan'],
+    [2005, 'lizhuoju'],
+    [2009, 'liaoqianqian']
+  ])
+  const knownUserNames = new Set<string>(hostUsersByUid.values())
+
+  // cgroup extraction across cgroup v1, v2, containerd
+  assert.equal(
+    extractContainerIdFromCgroup('0::/system.slice/docker-b8f67c29364f7676a1054bf9ead46301899fa89cd57452f33006bca496fc5ef5.scope'),
+    'b8f67c29364f7676a1054bf9ead46301899fa89cd57452f33006bca496fc5ef5'
+  )
+  assert.equal(
+    extractContainerIdFromCgroup('12:devices:/docker/4ad9caceba7cb2b12f355d67b02f059020bc9199062405f1acac676fde81b5df'),
+    '4ad9caceba7cb2b12f355d67b02f059020bc9199062405f1acac676fde81b5df'
+  )
+  assert.equal(
+    extractContainerIdFromCgroup('0::/system.slice/cri-containerd-abcdef1234567890.scope'),
+    'abcdef1234567890'
+  )
+  assert.equal(extractContainerIdFromCgroup('0::/user.slice/user-1008.slice/session-1.scope'), undefined)
+
+  // Path extraction & generic dir filtering
+  assert.equal(extractUserFromHostPath('/mnt/disk3/zhangzhendong/work/p05'), 'zhangzhendong')
+  assert.equal(extractUserFromHostPath('/mnt/disk2/guohongjie_home/.local/state'), 'guohongjie')
+  assert.equal(extractUserFromHostPath('/mnt/ceph_data/liuyutong/tmp/work'), 'liuyutong')
+  assert.equal(extractUserFromHostPath('/mnt/data/i-liukejun/labworker'), 'i-liukejun')
+  assert.equal(extractUserFromHostPath('/home/alice/exp'), 'alice')
+  assert.equal(extractUserFromHostPath('/data/bob/run'), 'bob')
+  assert.equal(extractUserFromHostPath('/workspace/carol/proj'), 'carol')
+  assert.equal(extractUserFromHostPath('/mnt/disk4/models/qwen'), undefined)
+  assert.equal(extractUserFromHostPath('/mnt/disk4/shared/weights'), undefined)
+  assert.equal(extractUserFromHostPath('/mnt/disk4'), undefined)
+
+  const inspectById = new Map([
+    // Case 1: gpu11 P1 docker_client + P2 RW=true + :ro trap
+    [
+      '35cb913755fc0000000000000000000000000000000000000000000000000000',
+      {
+        id: '35cb913755fc0000000000000000000000000000000000000000000000000000',
+        name: 'p05-vllm-Q1_fp8-p34202',
+        mounts: [
+          { source: '/mnt/data/liaoqianqian/Qwen/Qwen3.6-35B-A3B-FP8', destination: '/model', rw: false, ownerUid: 2009 },
+          { source: '/mnt/disk3/zhangzhendong/work/p05/cache', destination: '/cache', rw: true, ownerUid: 1008 }
+        ]
+      }
+    ],
+    // Case 2: gpu11 detached (no client) — MUST still resolve to zhangzhendong via RW=true, NEVER liaoqianqian via :ro!
+    [
+      '01e1f9240c1a0000000000000000000000000000000000000000000000000000',
+      {
+        id: '01e1f9240c1a0000000000000000000000000000000000000000000000000000',
+        name: 'p05-vllm-Q1_fp8-p34203',
+        mounts: [
+          { source: '/mnt/data/liaoqianqian/Qwen/Qwen3.6-35B-A3B-FP8', destination: '/model', rw: false, ownerUid: 2009 },
+          { source: '/mnt/disk3/zhangzhendong/work/p05/cache2', destination: '/cache', rw: true, ownerUid: 1008 }
+        ]
+      }
+    ],
+    // Case 3: Pure :ro shared model weights ONLY — MUST NOT misattribute to liaoqianqian, honest container_root!
+    [
+      'edbf670033f90000000000000000000000000000000000000000000000000000',
+      {
+        id: 'edbf670033f90000000000000000000000000000000000000000000000000000',
+        name: 'darvin-r3-check',
+        mounts: [
+          { source: '/mnt/data/liaoqianqian/Qwen/Qwen3.6-35B-A3B-FP8', destination: '/model', rw: false, ownerUid: 2009 },
+          { source: '/tmp/scratch_dir', destination: '/tmp', rw: true, ownerUid: 1007 }
+        ]
+      }
+    ],
+    // Case 4: P2 ownerUid fallback when RW=true path has no username
+    [
+      'aaaa111122220000000000000000000000000000000000000000000000000000',
+      {
+        id: 'aaaa111122220000000000000000000000000000000000000000000000000000',
+        name: 'anon_job',
+        mounts: [
+          { source: '/mnt/disk3/shared/exp_out', destination: '/out', rw: true, ownerUid: 1007 }
+        ]
+      }
+    ],
+    // Case 5: P3 Env HOME=/mnt/disk4/zhangzhendong/... (gpu52 ghost_fleet_dp0 pattern)
+    [
+      '8607e93133430000000000000000000000000000000000000000000000000000',
+      {
+        id: '8607e93133430000000000000000000000000000000000000000000000000000',
+        name: 'ghost_fleet_dp0',
+        env: ['HOME=/mnt/disk4/zhangzhendong/ghost_work/cache/home'],
+        mounts: [
+          { source: '/mnt/data', destination: '/mnt/data', rw: false },
+          { source: '/mnt/disk4', destination: '/mnt/disk4', rw: true, ownerUid: 0 }
+        ]
+      }
+    ],
+    // Case 6: P3 Labels com.orca.owner
+    [
+      'bbbb111122220000000000000000000000000000000000000000000000000000',
+      {
+        id: 'bbbb111122220000000000000000000000000000000000000000000000000000',
+        name: 'labeled_job',
+        labels: { 'com.orca.owner': 'guohongjie' },
+        mounts: []
+      }
+    ],
+    // Case 7: P3 numeric Config.User 2003:2003 -> liyuhan
+    [
+      '34d1478877920000000000000000000000000000000000000000000000000000',
+      {
+        id: '34d1478877920000000000000000000000000000000000000000000000000000',
+        name: 'word-gen-lora',
+        user: '2003:2003',
+        mounts: [{ source: '/mnt/data/liaoqianqian/model', destination: '/model', rw: false }]
+      }
+    ],
+    // Case 8: P3 docker_name (matches lizhuoju, rejects generic test)
+    [
+      'cccc111122220000000000000000000000000000000000000000000000000000',
+      {
+        id: 'cccc111122220000000000000000000000000000000000000000000000000000',
+        name: 'lizhuoju_qwen38_lora',
+        mounts: []
+      }
+    ],
+    [
+      'dddd111122220000000000000000000000000000000000000000000000000000',
+      {
+        id: 'dddd111122220000000000000000000000000000000000000000000000000000',
+        name: 'vllm-test-01',
+        mounts: []
+      }
+    ]
+  ])
+
+  const clients = [
+    { user: 'root', args: 'docker run --name darvin-r3-check vllm' },
+    { user: 'liuyutong', args: 'docker run --name p05-vllm-Q1_fp8-p3420 vllm' }, // prefix trap — must NOT match p34202!
+    { user: 'zhangzhendong', args: 'docker run --rm --name p05-vllm-Q1_fp8-p34202 vllm' }
+  ]
+
+  // P1 match
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 1, containerId: '35cb913755fc0000000000000000000000000000000000000000000000000000' },
+      clients,
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'zhangzhendong', launcherSource: 'docker_client', containerName: 'p05-vllm-Q1_fp8-p34202' }
+  )
+
+  // P2 RW=true wins over :ro liaoqianqian
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 2, containerId: '01e1f9240c1a0000000000000000000000000000000000000000000000000000' },
+      clients,
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'zhangzhendong', launcherSource: 'docker_rw_mount', containerName: 'p05-vllm-Q1_fp8-p34203' }
+  )
+
+  // Pure :ro + /tmp RW -> honest container_root (NEVER liaoqianqian or liuyutong!)
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 3, containerId: 'edbf670033f90000000000000000000000000000000000000000000000000000' },
+      clients,
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'root', launcherSource: 'container_root', containerName: 'darvin-r3-check' }
+  )
+
+  // P2 ownerUid fallback
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 4, containerId: 'aaaa111122220000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'liuyutong', launcherSource: 'docker_rw_mount', containerName: 'anon_job' }
+  )
+
+  // P3 Env HOME
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 5, containerId: '8607e93133430000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'zhangzhendong', launcherSource: 'docker_env_label', containerName: 'ghost_fleet_dp0' }
+  )
+
+  // P3 Label
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 6, containerId: 'bbbb111122220000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'guohongjie', launcherSource: 'docker_env_label', containerName: 'labeled_job' }
+  )
+
+  // P3 numeric Config.User
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'liyuhan',
+      meta: { pid: 7, containerId: '34d1478877920000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'liyuhan', launcherSource: 'docker_env_label', containerName: 'word-gen-lora' }
+  )
+
+  // P3 docker_name (and rejecting generic user `test`)
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 8, containerId: 'cccc111122220000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'lizhuoju', launcherSource: 'docker_name', containerName: 'lizhuoju_qwen38_lora' }
+  )
+  assert.deepEqual(
+    resolveGpuPidLauncher({
+      osUser: 'root',
+      meta: { pid: 9, containerId: 'dddd111122220000000000000000000000000000000000000000000000000000' },
+      clients: [],
+      inspectById,
+      hostUsersByUid,
+      knownUserNames
+    }),
+    { launcherUser: 'root', launcherSource: 'container_root', containerName: 'vllm-test-01' }
+  )
+
+  // Non-container processes: non-root, root+loginuid, root+sudoUser, root fallback
+  assert.deepEqual(
+    resolveGpuPidLauncher({ osUser: 'work', meta: { pid: 10 }, clients: [], inspectById, hostUsersByUid, knownUserNames }),
+    { launcherUser: 'work', launcherSource: 'host_proc' }
+  )
+  assert.deepEqual(
+    resolveGpuPidLauncher({ osUser: 'root', meta: { pid: 11, loginuid: 1003 }, clients: [], inspectById, hostUsersByUid, knownUserNames }),
+    { launcherUser: 'guohongjie', launcherSource: 'loginuid' }
+  )
+  assert.deepEqual(
+    resolveGpuPidLauncher({ osUser: 'root', meta: { pid: 12, loginuid: 4294967295, sudoUser: 'liuyutong' }, clients: [], inspectById, hostUsersByUid, knownUserNames }),
+    { launcherUser: 'liuyutong', launcherSource: 'sudo_user' }
+  )
+  assert.deepEqual(
+    resolveGpuPidLauncher({ osUser: 'root', meta: { pid: 13, loginuid: 4294967295 }, clients: [], inspectById, hostUsersByUid, knownUserNames }),
+    { launcherUser: 'root', launcherSource: 'host_proc' }
+  )
+
+  // launcherUsers deduplication sorted by total VRAM descending
+  assert.deepEqual(
+    computeGpuLauncherUsers([
+      { pid: 1, user: 'root', launcherUser: 'liuyutong', name: 'py', command: 'py', usedMiB: 2500 },
+      { pid: 2, user: 'root', launcherUser: 'zhangzhendong', name: 'vllm', command: 'vllm', usedMiB: 68000 },
+      { pid: 3, user: 'root', launcherUser: 'liuyutong', name: 'py', command: 'py', usedMiB: 2500 }
+    ]),
+    ['zhangzhendong', 'liuyutong']
+  )
+})
+
+test('v0.7.0 gpu-pool leases & gpu-gate locks prevent 0-VRAM exclusive & shared-reserved cards from counting as idle or shareable', () => {
+  // Short task name normalization
+  assert.equal(
+    shortenLeaseTaskName('rsi-ntl-w20-bicluster-68g-excl-item697-72ccba0-gpu3-20261225-f37484e72b904991a994ef549511163b'),
+    'rsi-ntl-w20-bicluster'
+  )
+  assert.equal(
+    shortenLeaseTaskName('rsi-ntl-w19-gemma3-27b-68g-excl-item686-72ccba0-gpu3-20261225-816e2ac16ddd447c9b35fa1886fca1ed'),
+    'rsi-ntl-w19-gemma3-27b'
+  )
+
+  // UTC dual-format timestamp parsing & expiration
+  const nowMs = Date.parse('2026-12-25T07:00:00Z')
+  assert.equal(parseUtcTimestampMs('2026-12-25 08:40:24.054140'), Date.parse('2026-12-25T08:40:24.054Z'))
+  assert.equal(parseUtcTimestampMs('2026-12-25T08:40:24Z'), Date.parse('2026-12-25T08:40:24Z'))
+  assert.equal(isLeaseActiveAt('2026-12-25 08:40:24.054140', nowMs), true)
+  assert.equal(isLeaseActiveAt('2026-12-25 06:59:59.000000', nowMs), false)
+  assert.equal(isLeaseActiveAt('2026-12-25T06:00:00Z', nowMs), false)
+  assert.equal(normalizePoolServerName('local'), 'gpu3')
+  assert.equal(normalizePoolServerName('172.27.128.224'), 'gpu224')
+
+  const rawProbe = [
+    '===OS===',
+    'Linux',
+    '===HOST===',
+    'ucloud-wlcb-gpu-003',
+    '===CPU_INFO===',
+    '128',
+    'Model name: AMD EPYC',
+    '===CPU_STAT===',
+    'cpu  100 0 50 850 0 0 0 0 0 0',
+    'cpu  200 0 100 1700 0 0 0 0 0 0',
+    '===LOAD===',
+    '1.0 1.0 1.0',
+    '===UPTIME===',
+    '3600.0 0.0',
+    '===MEM===',
+    'Mem: 1000000000 200000000 800000000 0 0 800000000',
+    '===DISK===',
+    '/dev/nvme0n1 1000000 100000 900000 10% /',
+    '===GPU===',
+    // GPU 0: 767 MiB driver baseline / 0% util / 0 procs + active EXCLUSIVE lease -> MUST be 'leased', NOT idle/inefficient!
+    '0, GPU-000, NVIDIA A100-SXM4-80GB, 0, 0, 767, 81920, 34, 55, 400',
+    // GPU 1: hardware shareable (30% util, 10G VRAM) + active EXCLUSIVE lease -> MUST NOT be 'shareable'!
+    '1, GPU-001, NVIDIA A100-SXM4-80GB, 30, 15, 10240, 81920, 48, 130, 400',
+    // GPU 4: 0 VRAM idle + active SHARED reservation (24G of 80G) -> 'shareable' (NOT idle!)
+    '4, GPU-004, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 32, 50, 400',
+    // GPU 5: 0 VRAM idle + active SHARED reservation (64G of 80G -> >=75% reserved) -> 'high_load' (NOT idle/shareable!)
+    '5, GPU-005, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 32, 50, 400',
+    // GPU 6: 0 VRAM idle + EXPIRED exclusive lease -> truly 'idle'!
+    '6, GPU-006, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 31, 48, 400',
+    // GPU 7: 0 VRAM idle + lease belonging to gpu224 -> ignored on gpu3, truly 'idle'!
+    '7, GPU-007, NVIDIA A100-SXM4-80GB, 0, 0, 0, 81920, 31, 48, 400',
+    '===GPU_PROCS===',
+    'GPU-001, 5001, python3, 10240',
+    '===GPU_PID_INFO===',
+    '5001 guohongjie python3 train.py',
+    '===GPU_POOL_LEASES===',
+    JSON.stringify([
+      {
+        leaseId: 'lease_excl_0',
+        serverName: 'local',
+        gpuIndices: [0],
+        owner: 'guohongjie',
+        taskName: 'rsi-ntl-w20-bicluster-68g-excl-item697-72ccba0-gpu3-20261225',
+        exclusive: true,
+        vramProfile: 'heavy',
+        reservedVramMiB: 65536,
+        expiresAt: '2026-12-25 08:40:24.054140'
+      },
+      {
+        leaseId: 'lease_excl_1',
+        serverName: 'local',
+        gpuIndices: [1],
+        owner: 'guohongjie',
+        taskName: 'rsi-ntl-w19-gemma3-27b-68g-excl-item686-72ccba0-gpu3-20261225',
+        exclusive: true,
+        vramProfile: 'heavy',
+        reservedVramMiB: 65536,
+        expiresAt: '2026-12-25T08:29:39Z'
+      },
+      {
+        leaseId: 'lease_shared_4',
+        serverName: 'gpu3',
+        gpuIndices: [4],
+        owner: 'liuyutong',
+        taskName: 'eval-small-24g-shared',
+        exclusive: false,
+        reservedVramMiB: 24576,
+        expiresAt: '2026-12-25 09:00:00'
+      },
+      {
+        leaseId: 'lease_shared_5',
+        serverName: 'gpu3',
+        gpuIndices: [5],
+        owner: 'zhangzhendong',
+        taskName: 'big-shared-reserve',
+        exclusive: false,
+        reservedVramMiB: 65536,
+        expiresAt: '2026-12-25 09:00:00'
+      },
+      {
+        leaseId: 'lease_expired_6',
+        serverName: 'local',
+        gpuIndices: [6],
+        owner: 'guohongjie',
+        taskName: 'old-expired-job',
+        exclusive: true,
+        reservedVramMiB: 65536,
+        expiresAt: '2026-12-25 06:00:00.000000'
+      },
+      {
+        leaseId: 'lease_other_host_7',
+        serverName: 'gpu224',
+        gpuIndices: [7],
+        owner: 'maqiancheng',
+        taskName: 'gpu224-only-job',
+        exclusive: true,
+        reservedVramMiB: 40960,
+        expiresAt: '2026-12-25 09:00:00'
+      }
+    ]),
+    '===GPU_GATE_LOCKS===',
+    JSON.stringify([
+      { minor: 0, allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' }
+    ])
+  ].join('\n')
+
+  const host = parseLinuxProbeOutput(rawProbe, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali',
+    collectedAt: nowMs,
+    durationMs: 200
+  })
+
+  const byIdx = new Map(host.nvidiaGpus!.map((g) => [g.index, g]))
+  // GPU 0: 0-proc / 767 MiB + exclusive -> leased, owner included, gate lock attached
+  assert.equal(byIdx.get(0)?.state, 'leased')
+  assert.equal(byIdx.get(0)?.stateLabel, '独占租约')
+  assert.ok(byIdx.get(0)?.statusReason.includes('gpu-pool 独占（暂无显存）· guohongjie · rsi-ntl-w20-bicluster'))
+  assert.deepEqual(byIdx.get(0)?.launcherUsers, ['guohongjie'])
+  assert.equal(byIdx.get(0)?.processSummary, '独占租约（暂无显存）· guohongjie · rsi-ntl-w20-bicluster')
+  assert.deepEqual(byIdx.get(0)?.gateLock, { allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' })
+
+  // GPU 1: active hardware shareable + exclusive -> leased (NOT shareable!)
+  assert.equal(byIdx.get(1)?.state, 'leased')
+  assert.ok(byIdx.get(1)?.statusReason.includes('gpu-pool 独占（禁共享）'))
+
+  // GPU 4: idle hardware + 24G shared reserve -> shareable (NOT idle!)
+  assert.equal(byIdx.get(4)?.state, 'shareable')
+  assert.ok(byIdx.get(4)?.statusReason.includes('共享预留'))
+  assert.deepEqual(byIdx.get(4)?.launcherUsers, ['liuyutong'])
+
+  // GPU 5: idle hardware + 64G/80G shared reserve (>=75%) -> high_load (NOT idle/shareable!)
+  assert.equal(byIdx.get(5)?.state, 'high_load')
+  assert.ok(byIdx.get(5)?.statusReason.includes('共享预留余量不足'))
+
+  // GPU 6 (expired lease) & GPU 7 (gpu224 lease) -> truly idle!
+  assert.equal(byIdx.get(6)?.state, 'idle')
+  assert.equal(byIdx.get(6)?.poolLeases, undefined)
+  assert.equal(byIdx.get(7)?.state, 'idle')
+  assert.equal(byIdx.get(7)?.poolLeases, undefined)
+
+  // Pool summary strictly excludes leased & reserved from idle; counts 2 leased, 2 idle, 1 shareable
+  assert.equal(host.gpuPool?.schedulableTotal, 6)
+  assert.equal(host.gpuPool?.schedulableIdle, 2)
+  assert.equal(host.gpuPool?.schedulableLeased, 2)
+  assert.equal(host.gpuPool?.schedulableShareable, 1)
+  assert.equal(host.gpuPool?.schedulableAvailable, 3)
+
+  // GpuHistoryTracker preserves leased state across rolling updates
+  const tracker = new GpuHistoryTracker()
+  tracker.applyToHost(host)
+  assert.equal(byIdx.get(0)?.state, 'leased')
+  assert.equal(byIdx.get(1)?.state, 'leased')
+  assert.equal(host.gpuPool?.schedulableIdle, 2)
+  assert.equal(host.gpuPool?.schedulableLeased, 2)
+})
+
+test('v0.7.0 hrb-cache-daemon.py matches src/gpu-launcher.ts resolution 100%, enforces TTL=45s inspect cache, and degrades safely on missing SQLite/gpu-gate', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { dirname, resolve } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const daemonPath = resolve(rootDir, 'scripts/hrb-cache-daemon.py')
+
+  const pyScript = [
+    'import importlib.util, json, sys',
+    'spec = importlib.util.spec_from_file_location("hrb_daemon", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'host_users = {1002: "test", 1003: "guohongjie", 1007: "liuyutong", 1008: "zhangzhendong", 2003: "liyuhan", 2005: "lizhuoju", 2009: "liaoqianqian"}',
+    'known = set(host_users.values())',
+    'clients = [{"user": "zhangzhendong", "args": "docker run --rm --name p05-vllm-Q1_fp8-p34202 vllm"}]',
+    'inspect = {',
+    '  "35cb913755fc": {"id": "35cb913755fc0000", "name": "p05-vllm-Q1_fp8-p34202", "mounts": [{"source": "/mnt/data/liaoqianqian/Qwen", "rw": False}, {"source": "/mnt/disk3/zhangzhendong/cache", "rw": True}]},',
+    '  "01e1f9240c1a": {"id": "01e1f9240c1a0000", "name": "p05-vllm-Q1_fp8-p34203", "mounts": [{"source": "/mnt/data/liaoqianqian/Qwen", "rw": False}, {"source": "/mnt/disk3/zhangzhendong/cache2", "rw": True}]},',
+    '  "edbf670033f9": {"id": "edbf670033f90000", "name": "darvin-r3-check", "mounts": [{"source": "/mnt/data/liaoqianqian/Qwen", "rw": False}]},',
+    '  "8607e9313343": {"id": "8607e93133430000", "name": "ghost_fleet_dp0", "env": ["HOME=/mnt/disk4/zhangzhendong/ghost_work/cache/home"], "mounts": [{"source": "/mnt/disk4", "rw": True, "ownerUid": 0}]},',
+    '  "34d147887792": {"id": "34d1478877920000", "name": "word-gen-lora", "user": "2003:2003", "mounts": []},',
+    '  "cccc11112222": {"id": "cccc111122220000", "name": "lizhuoju_qwen38_lora", "mounts": []}',
+    '}',
+    'pid_users = {1: "root", 2: "root", 3: "root", 4: "root", 5: "liyuhan", 6: "root", 7: "root"}',
+    'pid_meta = {',
+    '  1: {"pid": 1, "containerId": "35cb913755fc0000"},',
+    '  2: {"pid": 2, "containerId": "01e1f9240c1a0000"},',
+    '  3: {"pid": 3, "containerId": "edbf670033f90000"},',
+    '  4: {"pid": 4, "containerId": "8607e93133430000"},',
+    '  5: {"pid": 5, "containerId": "34d1478877920000"},',
+    '  6: {"pid": 6, "containerId": "cccc111122220000"},',
+    '  7: {"pid": 7, "loginuid": 1003}',
+    '}',
+    'res = mod.resolve_gpu_process_launchers(pid_users, pid_meta, clients, inspect, host_users, known)',
+    '# TTL=45s DockerInspectCache verification',
+    'cache = mod.DockerInspectCache(ttl_sec=45.0)',
+    'calls = []',
+    'def fake_fetch(cids): calls.append(list(cids)); return [{"id": c, "name": "c-" + c[:4], "startedAt": "2026-12-25T01:00:00Z"} for c in cids]',
+    'r1 = cache.get_records("gpu11", ["35cb913755fc0000"], fake_fetch, now_mono=100.0)',
+    'r2 = cache.get_records("gpu11", ["35cb913755fc0000"], fake_fetch, now_mono=140.0)',
+    'r3 = cache.get_records("gpu11", ["35cb913755fc0000"], fake_fetch, now_mono=146.0)',
+    '# Safe degradation on missing SQLite DB & missing /run/gpu-gate',
+    'missing_leases = mod.read_gpu_pool_leases("/nonexistent/path/adcc.sqlite3")',
+    'missing_locks = mod.read_gpu_gate_locks("/nonexistent/path/gpu-gate")',
+    'print(json.dumps({"res": res, "fetchCalls": len(calls), "r1": bool(r1), "r2": bool(r2), "r3": bool(r3), "missingLeases": missing_leases, "missingLocks": missing_locks}))'
+  ].join('\n')
+
+  const rawOut = execFileSync('python3', ['-c', pyScript, daemonPath], { encoding: 'utf8' })
+  const out = JSON.parse(rawOut) as {
+    res: Record<string, { launcherUser: string; launcherSource: string; containerName?: string }>
+    fetchCalls: number
+    r1: boolean
+    r2: boolean
+    r3: boolean
+    missingLeases: Record<string, unknown>
+    missingLocks: unknown[]
+  }
+
+  assert.deepEqual(out.res['1'], { launcherUser: 'zhangzhendong', launcherSource: 'docker_client', containerName: 'p05-vllm-Q1_fp8-p34202' })
+  assert.deepEqual(out.res['2'], { launcherUser: 'zhangzhendong', launcherSource: 'docker_rw_mount', containerName: 'p05-vllm-Q1_fp8-p34203' })
+  assert.deepEqual(out.res['3'], { launcherUser: 'root', launcherSource: 'container_root', containerName: 'darvin-r3-check' })
+  assert.deepEqual(out.res['4'], { launcherUser: 'zhangzhendong', launcherSource: 'docker_env_label', containerName: 'ghost_fleet_dp0' })
+  assert.deepEqual(out.res['5'], { launcherUser: 'liyuhan', launcherSource: 'docker_env_label', containerName: 'word-gen-lora' })
+  assert.deepEqual(out.res['6'], { launcherUser: 'lizhuoju', launcherSource: 'docker_name', containerName: 'lizhuoju_qwen38_lora' })
+  assert.deepEqual(out.res['7'], { launcherUser: 'guohongjie', launcherSource: 'loginuid' })
+  assert.equal(out.fetchCalls, 2, 'TTL=45s cache must hit at t+40s and refresh at t+46s')
+  assert.equal(out.r1 && out.r2 && out.r3, true)
+  assert.deepEqual(out.missingLeases, {})
+  assert.deepEqual(out.missingLocks, [])
+})
+
+test('v0.7.0 Codex blind-review regressions: gateLock fail-closed without SQLite, restart invalidation within TTL=45s, and SharedLeaseSnapshotCache transient-error retention', async () => {
+  const rawGateOnly = [
+    '===OS===',
+    'Linux',
+    '===HOST===',
+    'ucloud-wlcb-gpu-003',
+    '===CPU_INFO===',
+    '128',
+    'Model name: AMD EPYC',
+    '===CPU_STAT===',
+    'cpu  100 0 50 850 0 0 0 0 0 0',
+    'cpu  200 0 100 1700 0 0 0 0 0 0',
+    '===LOAD===',
+    '1.0 1.0 1.0',
+    '===UPTIME===',
+    '3600.0 0.0',
+    '===MEM===',
+    'Mem: 1000000000 200000000 800000000 0 0 800000000',
+    '===DISK===',
+    '/dev/nvme0n1 1000000 100000 900000 10% /',
+    '===GPU===',
+    '0, GPU-000, NVIDIA A100-SXM4-80GB, 0, 0, 767, 81920, 34, 55, 400',
+    '===GPU_PROCS===',
+    '',
+    '===GPU_PID_INFO===',
+    '',
+    '===GPU_GATE_LOCKS===',
+    JSON.stringify([{ minor: 0, allowUid: 1003, allowUser: 'guohongjie', authSlice: 'gpu-pool-auth.slice' }])
+  ].join('\n')
+
+  const host = parseLinuxProbeOutput(rawGateOnly, {
+    id: 'remote:gpu3',
+    label: 'gpu3',
+    isLocal: false,
+    connectedVia: 'gpu3_ali',
+    collectedAt: Date.parse('2026-12-25T07:00:00Z'),
+    durationMs: 120
+  })
+  assert.equal(host.nvidiaGpus?.[0].state, 'leased')
+  assert.equal(host.gpuPool?.schedulableIdle, 0)
+  assert.equal(host.gpuPool?.schedulableLeased, 1)
+  assert.deepEqual(host.nvidiaGpus?.[0].launcherUsers, ['guohongjie'])
+
+  const { execFileSync } = await import('node:child_process')
+  const { dirname, resolve } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const daemonPath = resolve(rootDir, 'scripts/hrb-cache-daemon.py')
+
+  const pyScript = [
+    'import datetime, importlib.util, json, sys',
+    'spec = importlib.util.spec_from_file_location("hrb_daemon", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'cache = mod.DockerInspectCache(ttl_sec=45.0)',
+    'calls = []',
+    'def fetcher(cids): calls.append(list(cids)); return [{"id": c, "name": "c", "startedAt": f"t{len(calls)}"} for c in cids]',
+    'cid = "35cb913755fc0000"',
+    'r1 = cache.get_records("gpu11", [cid], fetcher, now_mono=100.0, observed_epochs={cid: "1000"})',
+    'r2 = cache.get_records("gpu11", [cid], fetcher, now_mono=110.0, observed_epochs={cid: "1000"})',
+    'r3 = cache.get_records("gpu11", [cid], fetcher, now_mono=115.0, observed_epochs={cid: "2000"})',
+    'lc = mod.SharedLeaseSnapshotCache("/tmp/fake-db.sqlite3", ttl_sec=2.0)',
+    'now_u = datetime.datetime(2026, 12, 25, 7, 0, 0, tzinfo=datetime.timezone.utc)',
+    'orig_raw = mod._read_gpu_pool_leases_raw',
+    'state = {"mode": "ok"}',
+    'def fake_raw(path, now_utc=None):',
+    '  if state["mode"] == "ok":',
+    '    return {"gpu3": [{"leaseId": "l1", "serverName": "gpu3", "gpuIndices": [0], "owner": "guohongjie", "taskName": "rsi-a", "exclusive": True, "expiresAt": "2026-12-25 08:00:00"}]}',
+    '  return None',
+    'mod._read_gpu_pool_leases_raw = fake_raw',
+    's1 = lc.get_by_server(now_mono=10.0, now_utc=now_u)',
+    'state["mode"] = "err"',
+    's2 = lc.get_by_server(now_mono=15.0, now_utc=now_u)',
+    's3 = lc.get_by_server(now_mono=20.0, now_utc=datetime.datetime(2026, 12, 25, 9, 0, 0, tzinfo=datetime.timezone.utc))',
+    'mod._read_gpu_pool_leases_raw = orig_raw',
+    'print(json.dumps({"calls": len(calls), "s1": len(s1.get("gpu3", [])), "s2": len(s2.get("gpu3", [])), "s3": len(s3.get("gpu3", []))}))'
+  ].join('\n')
+
+  const res = JSON.parse(execFileSync('python3', ['-c', pyScript, daemonPath], { encoding: 'utf8' })) as {
+    calls: number
+    s1: number
+    s2: number
+    s3: number
+  }
+  assert.equal(res.calls, 2, 'epoch change at t+15s must immediately invalidate cached inspect before TTL=45s')
+  assert.equal(res.s1, 1)
+  assert.equal(res.s2, 1, 'transient SQLite read error must retain last-known-good unexpired lease')
+  assert.equal(res.s3, 0, 'retained lease must still expire once expiresAt <= now_utc')
 })

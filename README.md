@@ -147,3 +147,8 @@ The daemon (`scripts/hrb-cache-daemon.py`) uses only the Python 3 standard libra
 ## License
 
 MIT
+
+## v0.7.0 Highlights
+
+- **Real GPU Launcher Penetration**: Resolves real human launcher users across Docker containers (`docker_client` -> `RW=true` mounts with strict `:ro` anti-misattribution -> `Labels`/`Env`/`Config.User` -> container name -> honest `container_root` fallback) with a 45s TTL `(host, containerId, startedAt)` `docker inspect` cache.
+- **`gpu-pool` Lease & `gpu-gate` Lock Integration**: Read-only integration with `adcc-public.sqlite3` active leases and `/run/gpu-gate/lock-*.json` so 0-VRAM exclusively leased GPUs display as `独占租约` (`leased`) instead of `idle` and are strictly excluded from schedulable idle/shareable counts.

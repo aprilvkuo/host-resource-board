@@ -7,16 +7,41 @@ import {
   formatGpuDistribution,
   GPU_STATE_LABELS,
   GpuHistoryTracker,
+  isLeaseActiveAt,
+  normalizePoolServerName,
+  parseUtcTimestampMs,
   resolveGpuPoolHostKey,
   resolveGpuPoolPolicy,
+  shortenLeaseTaskName,
   summarizeGpuPool,
   summarizeHostGpuPool
 } from './gpu-state'
+import {
+  computeGpuLauncherUsers,
+  extractContainerIdFromCgroup,
+  extractUserFromHostPath,
+  isSystemMountPath,
+  isValidLabelEnvUser,
+  isValidNonRootOsUser,
+  normalizeLauncherSource,
+  parseDockerClientsSection,
+  parseDockerInspectSection,
+  parseGpuPidMetaSection,
+  parseHostUsersSection,
+  parsePreResolvedLaunchersSection,
+  resolveDockerClientUser,
+  resolveDockerEnvLabelUser,
+  resolveDockerNameUser,
+  resolveDockerRwMountUser,
+  resolveGpuPidLauncher
+} from './gpu-launcher'
 import type {
   AppleGpuMetrics,
   BoardSnapshot,
   CpuMetrics,
   DiskMetrics,
+  GpuGateLockInfo,
+  GpuPoolLeaseInfo,
   GpuProcessInfo,
   HostAlert,
   HostSnapshot,
@@ -37,10 +62,31 @@ export {
   formatGpuDistribution,
   GPU_STATE_LABELS,
   GpuHistoryTracker,
+  isLeaseActiveAt,
+  normalizePoolServerName,
+  parseUtcTimestampMs,
   resolveGpuPoolHostKey,
   resolveGpuPoolPolicy,
+  shortenLeaseTaskName,
   summarizeGpuPool,
-  summarizeHostGpuPool
+  summarizeHostGpuPool,
+  computeGpuLauncherUsers,
+  extractContainerIdFromCgroup,
+  extractUserFromHostPath,
+  isSystemMountPath,
+  isValidLabelEnvUser,
+  isValidNonRootOsUser,
+  normalizeLauncherSource,
+  parseDockerClientsSection,
+  parseDockerInspectSection,
+  parseGpuPidMetaSection,
+  parseHostUsersSection,
+  parsePreResolvedLaunchersSection,
+  resolveDockerClientUser,
+  resolveDockerEnvLabelUser,
+  resolveDockerNameUser,
+  resolveDockerRwMountUser,
+  resolveGpuPidLauncher
 }
 
 const SAFE_SSH_USER_RE = /^[A-Za-z0-9._-]{1,64}$/
@@ -473,17 +519,197 @@ function extractShortProcessName(processName: string, fullArgs?: string): string
   return base
 }
 
+
+export interface RawPoolLeaseRow {
+  leaseId: string
+  serverName: string
+  gpuIndices: number[]
+  owner: string
+  taskName: string
+  exclusive: boolean
+  vramProfile?: string
+  reservedVramMiB?: number
+  expiresAt?: string
+}
+
+export function parseGpuPoolLeasesSection(
+  text: string,
+  nowMs: number
+): RawPoolLeaseRow[] {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return []
+  const out: RawPoolLeaseRow[] = []
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!Array.isArray(parsed)) return []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      const leaseId = String(obj.leaseId ?? obj.lease_id ?? '').trim()
+      const serverName = normalizePoolServerName(String(obj.serverName ?? obj.server_name ?? ''))
+      const owner = String(obj.owner ?? '').trim()
+      const taskName = String(obj.taskName ?? obj.task_name ?? '').trim()
+      const expiresAt = typeof (obj.expiresAt ?? obj.expires_at) === 'string'
+        ? String(obj.expiresAt ?? obj.expires_at).trim()
+        : undefined
+      if (!leaseId || !serverName || !owner) continue
+      if (expiresAt && !isLeaseActiveAt(expiresAt, nowMs)) continue
+
+      let rawIndices = obj.gpuIndices ?? obj.gpu_indices
+      if (typeof rawIndices === 'string') {
+        try {
+          rawIndices = JSON.parse(rawIndices)
+        } catch {
+          rawIndices = []
+        }
+      }
+      if (!Array.isArray(rawIndices)) continue
+      const gpuIndices = rawIndices
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n >= 0)
+      if (gpuIndices.length === 0) continue
+
+      const exclusive = obj.exclusive === true || obj.exclusive === 1 || obj.exclusive === '1'
+      const vramProfileRaw = obj.vramProfile ?? obj.vram_profile
+      const vramProfile = typeof vramProfileRaw === 'string' && vramProfileRaw.trim()
+        ? vramProfileRaw.trim()
+        : undefined
+      const reservedRaw = obj.reservedVramMiB ?? obj.reserved_vram_mb
+      const reservedNum = Number(reservedRaw)
+      const reservedVramMiB =
+        Number.isFinite(reservedNum) && reservedNum > 0 ? Math.round(reservedNum) : undefined
+
+      out.push({
+        leaseId,
+        serverName,
+        gpuIndices,
+        owner,
+        taskName: taskName || leaseId,
+        exclusive,
+        ...(vramProfile ? { vramProfile } : {}),
+        ...(reservedVramMiB !== undefined ? { reservedVramMiB } : {}),
+        ...(expiresAt ? { expiresAt } : {})
+      })
+    }
+  } catch {
+    // ignore malformed GPU_POOL_LEASES JSON
+  }
+  return out
+}
+
+export function parseGpuGateLocksSection(text: string): Map<number, GpuGateLockInfo> {
+  const map = new Map<number, GpuGateLockInfo>()
+  const trimmed = (text || '').trim()
+  if (!trimmed) return map
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!Array.isArray(parsed)) return map
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      const minor = Number(obj.minor)
+      const allowUid = Number(obj.allowUid ?? obj.allow_uid)
+      if (!Number.isInteger(minor) || minor < 0) continue
+      if (!Number.isInteger(allowUid) || allowUid < 0) continue
+      const allowUserRaw = obj.allowUser ?? obj.allow_user
+      const allowUser =
+        typeof allowUserRaw === 'string' && allowUserRaw.trim() ? allowUserRaw.trim() : undefined
+      const authSliceRaw = obj.authSlice ?? obj.auth_slice
+      const authSlice =
+        typeof authSliceRaw === 'string' && authSliceRaw.trim() ? authSliceRaw.trim() : undefined
+      map.set(minor, {
+        allowUid,
+        ...(allowUser ? { allowUser } : {}),
+        ...(authSlice ? { authSlice } : {})
+      })
+    }
+  } catch {
+    // ignore malformed GPU_GATE_LOCKS JSON
+  }
+  return map
+}
+
+function resolveLinuxHostLeaseCanonicalNames(meta: {
+  id: string
+  label: string
+  hostname: string
+  connectedVia?: string
+  attemptedTargets?: string[]
+}): Set<string> {
+  const names = new Set<string>()
+  const add = (v?: string) => {
+    const n = normalizePoolServerName(v)
+    if (n) names.add(n)
+  }
+  add(meta.hostname)
+  add(meta.label)
+  add(meta.id)
+  if (meta.connectedVia) {
+    const cleaned = meta.connectedVia.replace(/\s*·\s*cache$/i, '').trim()
+    const sepIdx = Math.max(cleaned.lastIndexOf('→'), cleaned.lastIndexOf('>'))
+    add(sepIdx >= 0 ? cleaned.slice(sepIdx + 1) : cleaned)
+  }
+  for (const t of meta.attemptedTargets || []) {
+    const cleaned = t.replace(/\s*·\s*cache$/i, '').trim()
+    const sepIdx = Math.max(cleaned.lastIndexOf('→'), cleaned.lastIndexOf('>'))
+    add(sepIdx >= 0 ? cleaned.slice(sepIdx + 1) : cleaned)
+  }
+  return names
+}
+
+function summarizeGpuProcessesWithLeases(
+  procs: GpuProcessInfo[],
+  leases?: GpuPoolLeaseInfo[],
+  gateLock?: GpuGateLockInfo
+): string {
+  if (procs.length > 0) return summarizeGpuProcesses(procs)
+  if (leases && leases.length > 0) {
+    const excl = leases.find((l) => l.exclusive)
+    if (excl) {
+      return `独占租约（暂无显存）· ${excl.owner} · ${excl.shortTaskName}`
+    }
+    const shared = leases.filter((l) => !l.exclusive && (l.reservedVramMiB || 0) > 0)
+    if (shared.length > 0) {
+      const totalRes = shared.reduce((s, l) => s + (l.reservedVramMiB || 0), 0)
+      return `共享预留 (${formatMiBAsGiB(totalRes)}) · ${shared[0].owner} · ${shared[0].shortTaskName}`
+    }
+  }
+  if (gateLock) {
+    const who = gateLock.allowUser || `uid ${gateLock.allowUid}`
+    return `门禁锁定（暂无显存）· ${who}`
+  }
+  return '空闲'
+}
+
+function shortContainerTag(containerName: string | undefined): string {
+  if (!containerName) return ''
+  const clean = containerName.trim().replace(/^\/+/, '')
+  if (!clean) return ''
+  return clean.length > 24 ? `${clean.slice(0, 23)}…` : clean
+}
+
 function summarizeGpuProcesses(procs: GpuProcessInfo[]): string {
   if (procs.length === 0) return '空闲'
-  const groups = new Map<string, { name: string; user: string; count: number; totalMiB: number }>()
+  const groups = new Map<
+    string,
+    { name: string; user: string; container: string; count: number; totalMiB: number }
+  >()
   for (const p of procs) {
-    const key = `${p.name}@@${p.user}`
+    const effectiveUser = (p.launcherUser || p.user || '').trim() || 'unknown'
+    const shortContainer = shortContainerTag(p.containerName)
+    const key = `${p.name}@@${effectiveUser}@@${shortContainer}`
     const prev = groups.get(key)
     if (prev) {
       prev.count += 1
       prev.totalMiB += p.usedMiB
     } else {
-      groups.set(key, { name: p.name, user: p.user, count: 1, totalMiB: p.usedMiB })
+      groups.set(key, {
+        name: p.name,
+        user: effectiveUser,
+        container: shortContainer,
+        count: 1,
+        totalMiB: p.usedMiB
+      })
     }
   }
   const sorted = [...groups.values()].sort((a, b) => b.totalMiB - a.totalMiB)
@@ -491,7 +717,13 @@ function summarizeGpuProcesses(procs: GpuProcessInfo[]): string {
     .slice(0, 3)
     .map((g) => {
       const prefix = g.count > 1 ? `${g.count}× ` : ''
-      const userPart = g.user && g.user !== 'unknown' ? `${g.user}, ` : ''
+      const userLabel =
+        g.user && g.user !== 'unknown'
+          ? g.container
+            ? `${g.user} · ${g.container}`
+            : g.user
+          : g.container
+      const userPart = userLabel ? `${userLabel}, ` : ''
       return `${prefix}${g.name} (${userPart}${formatMiBAsGiB(g.totalMiB)})`
     })
     .join(' + ')
@@ -885,6 +1117,15 @@ export function parseLinuxProbeOutput(
     pidMap.set(Number(m[1]), { user: m[2], args: m[3].trim() })
   }
 
+  // Optional real launcher resolution metadata (from Plan A2 daemon or direct SSH probe)
+  const preResolvedLaunchers = parsePreResolvedLaunchersSection(sec.GPU_PID_LAUNCHERS || '')
+  const pidMetaMap = parseGpuPidMetaSection(sec.GPU_PID_META || '')
+  const { byUid: hostUsersByUid, knownNames: knownHostUserNames } = parseHostUsersSection(
+    sec.HOST_USERS || ''
+  )
+  const dockerClients = parseDockerClientsSection(sec.DOCKER_CLIENTS || '')
+  const dockerInspectById = parseDockerInspectSection(sec.GPU_DOCKER_INSPECT || '')
+
   // GPU compute processes indexed by gpu_uuid
   const procsByUuid = new Map<string, GpuProcessInfo[]>()
   for (const rawLine of (sec.GPU_PROCS || '').split('\n')) {
@@ -898,17 +1139,75 @@ export function parseLinuxProbeOutput(
     const usedMiB = Number(cols[3]) || 0
     if (!uuid || !Number.isFinite(pid)) continue
     const pidInfo = pidMap.get(pid)
+    const osUser = pidInfo?.user || 'unknown'
+    const pre = preResolvedLaunchers.get(pid)
+    let launcherUser: string | undefined
+    let launcherSource: string | undefined
+    let containerName: string | undefined
+
+    if (pre && pre.launcherUser) {
+      launcherUser = pre.launcherUser
+      launcherSource = normalizeLauncherSource(pre.launcherSource) || pre.launcherSource
+      containerName = pre.containerName
+    } else {
+      const resolved = resolveGpuPidLauncher({
+        osUser,
+        meta: pidMetaMap.get(pid),
+        clients: dockerClients,
+        inspectById: dockerInspectById,
+        hostUsersByUid,
+        knownUserNames: knownHostUserNames
+      })
+      if (resolved) {
+        launcherUser = resolved.launcherUser
+        launcherSource = resolved.launcherSource
+        containerName = resolved.containerName
+      }
+    }
+
     const proc: GpuProcessInfo = {
       pid,
-      user: pidInfo?.user || 'unknown',
+      user: osUser,
       name: extractShortProcessName(rawProcName, pidInfo?.args),
       command: pidInfo?.args || rawProcName,
-      usedMiB
+      usedMiB,
+      ...(launcherUser ? { launcherUser } : {}),
+      ...(launcherSource ? { launcherSource } : {}),
+      ...(containerName ? { containerName } : {})
     }
     const list = procsByUuid.get(uuid) || []
     list.push(proc)
     procsByUuid.set(uuid, list)
   }
+
+  // Optional gpu-pool active leases & gpu-gate hardware locks
+  const hostCanonicalNames = resolveLinuxHostLeaseCanonicalNames({
+    id: meta.id,
+    label: meta.label,
+    hostname,
+    connectedVia: meta.connectedVia,
+    attemptedTargets: meta.attemptedTargets
+  })
+  const leasesByGpuIdx = new Map<number, GpuPoolLeaseInfo[]>()
+  for (const row of parseGpuPoolLeasesSection(sec.GPU_POOL_LEASES || '', meta.collectedAt)) {
+    if (!hostCanonicalNames.has(row.serverName)) continue
+    const leaseInfo: GpuPoolLeaseInfo = {
+      leaseId: row.leaseId,
+      owner: row.owner,
+      taskName: row.taskName,
+      shortTaskName: shortenLeaseTaskName(row.taskName),
+      exclusive: row.exclusive,
+      ...(row.vramProfile ? { vramProfile: row.vramProfile } : {}),
+      ...(row.reservedVramMiB !== undefined ? { reservedVramMiB: row.reservedVramMiB } : {}),
+      ...(row.expiresAt ? { expiresAt: row.expiresAt } : {})
+    }
+    for (const gIdx of row.gpuIndices) {
+      const list = leasesByGpuIdx.get(gIdx) || []
+      list.push(leaseInfo)
+      leasesByGpuIdx.set(gIdx, list)
+    }
+  }
+  const gateLocksByMinor = parseGpuGateLocksSection(sec.GPU_GATE_LOCKS || '')
 
   // NVIDIA GPUs: index, uuid, name, util.gpu, util.mem, mem.used, mem.total, temp, power.draw, power.limit
   const nvidiaGpus: NvidiaGpuMetrics[] = []
@@ -931,6 +1230,8 @@ export function parseLinuxProbeOutput(
     const memPct = round1((usedMiB / totalMiB) * 100)
     const powerPct = computePowerPct(powerW, powerLimitW)
     const processes = (procsByUuid.get(uuid) || []).sort((a, b) => b.usedMiB - a.usedMiB)
+    const poolLeases = leasesByGpuIdx.get(index)
+    const gateLock = gateLocksByMinor.get(index)
     const { state, label, reason } = classifyNvidiaGpu({
       utilPct,
       memUtilPct,
@@ -941,8 +1242,18 @@ export function parseLinuxProbeOutput(
       powerLimitW,
       powerPct,
       tempC,
-      processCount: processes.length
+      processCount: processes.length,
+      poolLeases,
+      gateLock
     })
+    let launcherUsers = computeGpuLauncherUsers(processes)
+    if ((!launcherUsers || launcherUsers.length === 0) && poolLeases && poolLeases.length > 0) {
+      const leaseOwners = [...new Set(poolLeases.map((l) => l.owner).filter((u) => u && u !== 'unknown'))]
+      if (leaseOwners.length > 0) launcherUsers = leaseOwners
+    }
+    if ((!launcherUsers || launcherUsers.length === 0) && gateLock?.allowUser) {
+      launcherUsers = [gateLock.allowUser]
+    }
 
     nvidiaGpus.push({
       index,
@@ -962,7 +1273,10 @@ export function parseLinuxProbeOutput(
       statusReason: reason,
       poolSchedulable: false,
       processes,
-      processSummary: summarizeGpuProcesses(processes)
+      ...(launcherUsers ? { launcherUsers } : {}),
+      ...(poolLeases && poolLeases.length > 0 ? { poolLeases } : {}),
+      ...(gateLock ? { gateLock } : {}),
+      processSummary: summarizeGpuProcessesWithLeases(processes, poolLeases, gateLock)
     })
   }
   nvidiaGpus.sort((a, b) => a.index - b.index)
@@ -1119,6 +1433,7 @@ function formatGpuDistCompact(counts: ReturnType<typeof countNvidiaGpuStates>): 
   const parts: string[] = []
   if (counts.idle > 0) parts.push(`${counts.idle}空`)
   if (counts.shareable > 0) parts.push(`${counts.shareable}共`)
+  if (counts.leased > 0) parts.push(`${counts.leased}独`)
   if (counts.inefficient > 0) parts.push(`${counts.inefficient}低`)
   if (counts.highLoad > 0) parts.push(`${counts.highLoad}高`)
   if (counts.saturated > 0) parts.push(`${counts.saturated}饱`)
@@ -1151,6 +1466,11 @@ function formatPoolPrimaryBarText(
     return compact
       ? `可支配 ${schedulableShareable}共/${schedulableTotal}`
       : `可支配 ${schedulableShareable}可共享/${schedulableTotal}`
+  }
+  if (pool.schedulableLeased > 0) {
+    return compact
+      ? `可支配 ${schedulableTotal}卡占(${pool.schedulableLeased}独)`
+      : `可支配 ${schedulableTotal}卡占用(${pool.schedulableLeased}独占)`
   }
   if (schedulableInefficient > 0) {
     return compact
